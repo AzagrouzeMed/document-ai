@@ -1,4 +1,5 @@
 """Serveur local Document AI. Lancement : python lancer_web.py"""
+import importlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from rapport_pdf import export_pdf
 import stockage
@@ -190,6 +192,7 @@ def worker(p,source,lang,sans_llm):
     try:
         write_status(p,etat='analyse',message='Lecture des pages et extraction en cours…')
         env=os.environ.copy();env['PYTHONUTF8']='1';env['PYTHONUNBUFFERED']='1'
+        env.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK','True')
         with (p/'traitement.log').open('w',encoding='utf-8') as stream:
             process=subprocess.run(build_command(p,source,lang,sans_llm),stdout=stream,
                 stderr=subprocess.STDOUT,env=env,timeout=3600)
@@ -440,6 +443,14 @@ def rag_statut():
         raise HTTPException(503,'Statut RAG indisponible.') from None
 
 
+def _executer_rag_indexation(base,index_dir,forcer):
+    if not base.exists():
+        return dict(etat='vide',nombre_factures=0,nombre_vecteurs=0,
+                    statut=rag_hybride.statut_index(base,index_dir))
+    sync=rag_hybride.synchroniser_index(base,index_dir,forcer=forcer)
+    return dict(**sync,statut=rag_hybride.statut_index(base,index_dir))
+
+
 @app.post('/api/rag/indexer')
 async def rag_indexer(request:Request):
     forcer=False
@@ -452,13 +463,8 @@ async def rag_indexer(request:Request):
     except ValueError:
         raise HTTPException(422,'JSON invalide.') from None
     try:
-        base=DATA/'document_ai.db'
-        if not base.exists():
-            return dict(etat='vide',nombre_factures=0,nombre_vecteurs=0,
-                        statut=rag_hybride.statut_index(base,rag_index_dir()))
-        sync=rag_hybride.synchroniser_index(base,rag_index_dir(),forcer=forcer)
-        return dict(**sync,statut=rag_hybride.statut_index(base,rag_index_dir()))
-    except (sqlite3.Error,OSError) as exc:
+        return await run_in_threadpool(_executer_rag_indexation,DATA/'document_ai.db',rag_index_dir(),forcer)
+    except (sqlite3.Error,OSError,ImportError,RuntimeError) as exc:
         raise HTTPException(503,f'Indexation vectorielle indisponible : {exc}') from None
 
 
@@ -502,13 +508,14 @@ async def rag_question_globale(request:Request):
     if facture_id is not None:
         if isinstance(facture_id,bool) or not isinstance(facture_id,int) or facture_id<1:
             raise HTTPException(422,'facture_id invalide.')
-        exiger_facture_enregistree(facture_id)
+        await run_in_threadpool(exiger_facture_enregistree,facture_id)
     top_k=payload.get('top_k',8)
     if isinstance(top_k,bool) or not isinstance(top_k,int) or not 1<=top_k<=20:
         raise HTTPException(422,'top_k doit être un entier entre 1 et 20.')
     utiliser_llm=bool(payload.get('utiliser_llm',True))
     try:
-        return rag_hybride.poser_question_hybride(
+        return await run_in_threadpool(
+            rag_hybride.poser_question_hybride,
             payload['question'],DATA/'document_ai.db',rag_index_dir(),
             facture_id=facture_id,top_k=top_k,utiliser_llm=utiliser_llm,
         )
@@ -589,7 +596,7 @@ def reindexer_toutes_factures():
 
 def validate_file(path,suffix):
     if suffix=='.pdf':
-        from pypdf import PdfReader
+        PdfReader=importlib.import_module('pypdf').PdfReader
         if path.read_bytes()[:5]!=b'%PDF-':raise ValueError('Le fichier ne semble pas être un PDF valide.')
         reader=PdfReader(str(path))
         if reader.is_encrypted:raise ValueError('Les PDF protégés par mot de passe ne sont pas pris en charge.')
@@ -669,6 +676,12 @@ def parse_montant(value):
     return value
 
 
+def _montant_exact(raw,parsed):
+    if parsed is None:return None
+    if isinstance(raw,str):return raw.strip().replace(',','.')
+    return parsed
+
+
 @app.post('/api/traitements/{job_id}/valider-montants')
 async def validate_amounts(job_id:str,request:Request):
     run=result_folder(folder(job_id))
@@ -682,6 +695,17 @@ async def validate_amounts(job_id:str,request:Request):
         from fastapi.responses import JSONResponse
         message='Contrôle incomplet' if controle['etat']=='non_verifiable' else f"Montants incohérents : écart de {controle['ecart']}."
         return JSONResponse(status_code=422,content=dict(detail=message,controle=controle,montants=montants))
+    montants_exacts={key:_montant_exact(payload[key],montants[key]) for key in MONTANTS}
+    chemin_base=DATA/'document_ai.db'
+    facture_id=None
+    if chemin_base.is_file():
+        try:
+            stockage.initialiser_base(chemin_base)
+            facture_id=stockage.valider_montants_par_traitement(job_id,montants_exacts,chemin_base=chemin_base)
+        except ValueError:
+            raise HTTPException(422,'Montants refusés lors de la sauvegarde.') from None
+        except (sqlite3.Error,OSError):
+            raise HTTPException(503,"Enregistrement impossible. Les montants n'ont pas été sauvegardés.") from None
     saved=dict(montants=montants,controle=controle,validated_at=now(),statut='montants_valides')
     # A unique temporary file keeps concurrent submissions atomic.
     temp=run/('montants-'+uuid.uuid4().hex+'.tmp')
@@ -689,6 +713,9 @@ async def validate_amounts(job_id:str,request:Request):
         temp.write_text(json.dumps(saved,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
         temp.replace(run/'montants_valides.json')
     finally:temp.unlink(missing_ok=True)
+    if facture_id is not None and rag_hybride._EMBEDDER is not None:
+        try:rag_hybride.synchroniser_index(chemin_base,rag_index_dir())
+        except Exception:pass
     return saved
 
 

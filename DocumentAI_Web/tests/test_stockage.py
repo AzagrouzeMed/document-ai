@@ -84,12 +84,15 @@ class StockageTests(unittest.TestCase):
     def test_precision_devises(self):
         for devise in ('MAD', 'EUR'):
             with self.subTest(devise=devise):
-                with self.assertRaises(ValueError):
-                    self.enregistrer({'devise': devise, 'total_ht': '0.001'})
+                f = s.lire_facture(self.enregistrer({'devise': devise, 'total_ht': '0.001'}), self.base)
+                self.assertEqual(f['total_ht'], '0.001')
+                self.assertIsNone(f['total_ht_centimes'])
         for devise in ('JPY', 'KWD', None):
             f = s.lire_facture(self.enregistrer({'devise': devise, 'total_ht': '1.12345'}), self.base)
             self.assertEqual(f['total_ht'], '1.12345')
             self.assertIsNone(f['total_ht_centimes'])
+        self.assertIsNone(s.montant_vers_centimes('0.001'))
+        self.assertIsNone(s.montant_vers_centimes('-0.001'))
         self.assertEqual(s.montant_vers_centimes('-0.01'), -1)
         self.assertEqual(s.montant_vers_centimes('12.3000'), 1230)
         with localcontext() as contexte:
@@ -149,7 +152,7 @@ class StockageTests(unittest.TestCase):
     def test_corrections_refusees(self):
         identifiant = self.enregistrer()
         for champ, valeur in (('json_brut', '{}'), ('id', 2), ('client = NULL;--', 'x'),
-                              ('client', 12), ('total_ht', True), ('total_ht', '0.001'),
+                              ('client', 12), ('total_ht', True),
                               ('statut', 'confirmee')):
             with self.subTest(champ=champ, valeur=valeur):
                 with self.assertRaises(ValueError):
@@ -170,10 +173,11 @@ class StockageTests(unittest.TestCase):
 
     def test_correction_devise(self):
         identifiant = self.enregistrer({'devise': 'KWD', 'total_ht': '0.001'})
-        with self.assertRaises(ValueError):
-            s.corriger_champ(identifiant, 'devise', 'MAD', chemin_base=self.base)
-        self.assertEqual(s.lire_facture(identifiant, self.base)['devise'], 'KWD')
-        self.assertEqual(s.lire_validations(identifiant, self.base), [])
+        s.corriger_champ(identifiant, 'devise', 'MAD', chemin_base=self.base)
+        f = s.lire_facture(identifiant, self.base)
+        self.assertEqual(f['devise'], 'MAD')
+        self.assertEqual(f['total_ht'], '0.001')
+        self.assertIsNone(f['total_ht_centimes'])
         s.corriger_champ(identifiant, 'total_ht', '0.01', chemin_base=self.base)
         s.corriger_champ(identifiant, 'devise', 'EUR', chemin_base=self.base)
         self.assertEqual(s.lire_facture(identifiant, self.base)['total_ht_centimes'], 1)
@@ -256,18 +260,51 @@ class StockageTests(unittest.TestCase):
 
     def test_precision_total_generique_et_champ_invalide(self):
         for devise in ('MAD', 'EUR', 'mad'):
-            with self.assertRaises(ValueError):
-                self.enregistrer({'devise': devise, 'total_document': '0.001'})
+            f = s.lire_facture(self.enregistrer({'devise': devise, 'total_document': '0.001'}), self.base)
+            self.assertEqual(f['total_document'], '0.001')
         identifiant = self.enregistrer({'devise': 'KWD', 'total_document': '0.001'})
-        with self.assertRaises(ValueError):
-            s.corriger_champ(identifiant, 'devise', 'EUR', chemin_base=self.base)
+        s.corriger_champ(identifiant, 'devise', 'EUR', chemin_base=self.base)
+        self.assertEqual(s.lire_facture(identifiant, self.base)['total_document'], '0.001')
         with self.assertRaises(ValueError):
             s.corriger_champ(identifiant, [], 'x', chemin_base=self.base)
         autre = self.enregistrer({'devise': 'EUR'})
+        s.corriger_champ(autre, 'total_document', '0.001', chemin_base=self.base)
+        self.assertEqual(s.lire_facture(autre, self.base)['total_document'], '0.001')
+        self.assertEqual(len(s.lire_validations(identifiant, self.base)), 1)
+        self.assertEqual(len(s.lire_validations(autre, self.base)), 1)
+
+    def test_valider_montants_par_traitement(self):
+        traitement_id = 'b' * 32
+        identifiant = s.enregistrer_facture(self.document, self.base, traitement_id=traitement_id)
+        brut = s.lire_facture(identifiant, self.base)['json_brut']
+        self.assertIsNone(
+            s.valider_montants_par_traitement('c' * 32, {'total_ht': '10', 'montant_tva': '2', 'total_ttc': '12'}, chemin_base=self.base)
+        )
+        ret = s.valider_montants_par_traitement(
+            traitement_id,
+            {'total_ht': '12.30', 'montant_tva': '2.46', 'total_ttc': '14.76'},
+            chemin_base=self.base,
+        )
+        self.assertEqual(ret, identifiant)
+        f = s.lire_facture(identifiant, self.base)
+        self.assertEqual((f['total_ht'], f['montant_tva'], f['total_ttc']), ('12.30', '2.46', '14.76'))
+        self.assertEqual((f['total_ht_centimes'], f['montant_tva_centimes'], f['total_ttc_centimes']), (1230, 246, 1476))
+        self.assertEqual(f['statut'], 'partiel')
+        self.assertEqual(f['json_brut'], brut)
+        hist = s.lire_validations(identifiant, self.base)
+        self.assertEqual([(h['champ'], h['action']) for h in hist],
+                         [('total_ht', 'confirmation'), ('montant_tva', 'correction'), ('total_ttc', 'correction')])
+        # Montants a plus de 2 decimales acceptes sans perte de precision dans TEXT.
+        s.valider_montants_par_traitement(
+            traitement_id,
+            {'total_ht': '10.005', 'montant_tva': '2.001', 'total_ttc': '12.006'},
+            chemin_base=self.base,
+        )
+        f2 = s.lire_facture(identifiant, self.base)
+        self.assertEqual((f2['total_ht'], f2['montant_tva'], f2['total_ttc']), ('10.005', '2.001', '12.006'))
+        self.assertEqual((f2['total_ht_centimes'], f2['montant_tva_centimes'], f2['total_ttc_centimes']), (None, None, None))
         with self.assertRaises(ValueError):
-            s.corriger_champ(autre, 'total_document', '0.001', chemin_base=self.base)
-        self.assertEqual(s.lire_validations(identifiant, self.base), [])
-        self.assertEqual(s.lire_validations(autre, self.base), [])
+            s.valider_montants_par_traitement(traitement_id, {'statut': 'valide'}, chemin_base=self.base)
 
     def test_import_sans_effet(self):
         with patch('sqlite3.connect', side_effect=AssertionError('Connexion pendant import')):

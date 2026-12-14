@@ -6,7 +6,21 @@ const labels={fournisseur:'Fournisseur',ice_fournisseur:'ICE fournisseur',client
 const amountKeys=['total_ht','montant_tva','total_ttc'];
 const lineLabels={designation:'Désignation',taux_tva:'TVA (%)',quantite:'Quantité',unite:'Unité',prix_unitaire:'Prix unitaire (base non précisée)',montant:'Montant (base non précisée)',hauteur_cm:'Hauteur (cm)',largeur_cm:'Largeur (cm)',prix_unitaire_ht:'Prix unitaire HT',montant_ht:'Montant HT',prix_unitaire_ttc:'Prix unitaire TTC',montant_ttc:'Montant TTC',page:'Page'};
 function node(tag,text,className){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(className)e.className=className;return e;}
-function show(view){for(const name of ['upload','progress','result'])$(name+'-view').classList.toggle('hidden',name!==view);}
+const ALL_SECTIONS=['hybrid-rag','upload-view','progress-view','result-view','saved-invoices'];
+function showSection(targetId,crumb){
+ if(!ALL_SECTIONS.includes(targetId))return;
+ for(const id of ALL_SECTIONS){const el=$(id);if(el)el.classList.toggle('hidden',id!==targetId);}
+ const pillTarget=(targetId==='progress-view'||targetId==='result-view')?'upload-view':targetId;
+ let activeLabel=null;
+ for(const btn of document.querySelectorAll('.nav-pill')){
+  const on=btn.dataset.section===pillTarget;
+  btn.classList.toggle('active',on);
+  if(on)activeLabel=btn.textContent.trim();
+ }
+ const bc=$('breadcrumb');
+ if(bc)bc.textContent=crumb||activeLabel||bc.textContent;
+}
+function show(view){showSection(view+'-view');}
 function format(value){if(value===null||value===undefined||value==='')return '—';if(typeof value==='number')return new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2}).format(value);return String(value);}
 async function api(url,options={}){const r=await fetch(url,options);if(!r.ok){let msg;try{msg=(await r.json()).detail;}catch{msg='Le serveur est indisponible.';}throw new Error(typeof msg==='string'?msg:'La demande a été refusée.');}return r.json();}
 function setFile(file){selectedFile=file;$('drop-title').textContent=file?file.name:'Déposez votre document ici';$('file-info').textContent=file?`${(file.size/1024/1024).toFixed(2)} Mo · prêt à être importé`:'ou choisissez un fichier sur votre ordinateur';$('submit').disabled=!file;$('upload-error').classList.add('hidden');}
@@ -19,10 +33,11 @@ function setTab(name){for(const b of document.querySelectorAll('[data-tab]'))b.s
 function renderResult(id,job,result){const d=result.document,c=result.controles;currentDocument=d;show('result');$('breadcrumb').textContent='Résultat';$('result-title').textContent=job.nom_fichier;$('document-id').textContent=d.document_id;$('review-status').textContent=d.statut==='partiel'?'Résultat partiel':'À vérifier';$('metric-type').textContent=d.type_document==='inconnu'?'Non identifié':d.type_document==='devis'?'Devis':'Facture';$('metric-pages').textContent=(d.pages_traitees||[]).length;$('metric-lines').textContent=(d.lignes||[]).length;$('metric-total').textContent=(d.total_ttc??d.total_document)==null?'Non extrait':format(d.total_ttc??d.total_document)+' '+(d.devise||'');if($('metric-total-label'))$('metric-total-label').textContent=d.total_ttc==null?'Total (base non précisée)':'Total TTC';
 const base=`/api/traitements/${id}`;for(const [el,kind] of [['download-json','json'],['download-pdf','pdf'],['download-controls','controles'],['download-proofs','preuves'],['download-text','texte']])$(el).href=base+'/telecharger/'+kind;
 $('download-pdf').classList.toggle('hidden',!job.pdf_disponible);
-const fields=$('fields-list');fields.replaceChildren();for(const [key,label] of Object.entries(labels)){const row=node('div');row.append(node('dt',label));const value=node('dd');if(amountKeys.includes(key)){const input=node('input');input.type='text';input.inputMode='decimal';input.id='amount-'+key;input.name=key;input.setAttribute('aria-label',label);input.value=d[key]==null?'':String(d[key]).replace('.',',');input.addEventListener('input',()=>{$('amounts-status').textContent='Modifications non validées';});value.append(input);}else{value.textContent=format(d[key]);value.className=d[key]==null?'missing':'';}value.dir='auto';row.append(value);fields.append(row);}
+const numericLineKeys=new Set(['quantite','prix_unitaire','montant','hauteur_cm','largeur_cm','prix_unitaire_ht','montant_ht','prix_unitaire_ttc','montant_ttc','taux_tva','page']);
+const fields=$('fields-list');fields.replaceChildren();for(const [key,label] of Object.entries(labels)){const row=node('div',undefined,amountKeys.includes(key)?'field-amount':'');row.append(node('dt',label));const value=node('dd');if(amountKeys.includes(key)){const input=node('input');input.type='text';input.inputMode='decimal';input.id='amount-'+key;input.name=key;input.setAttribute('aria-label',label);input.value=d[key]==null?'':String(d[key]).replace('.',',');input.addEventListener('input',()=>{$('amounts-status').textContent='Modifications non validées';});value.append(input);}else{value.textContent=format(d[key]);value.className=d[key]==null?'missing':'';}value.dir='auto';row.append(value);fields.append(row);}
 $('amounts-status').textContent=result.montants_validation?'Montants validés · '+new Date(result.montants_validation.validated_at).toLocaleString('fr-FR'): 'Montants à vérifier';
 const preview=$('source-preview');preview.replaceChildren();$('open-source').href=base+'/source';if(job.nom_fichier.toLowerCase().endsWith('.pdf')){const iframe=document.createElement('iframe');iframe.src=base+'/source';iframe.title='Aperçu du document original';preview.append(iframe);}else{const img=document.createElement('img');img.src=base+'/source';img.alt='Document original importé';preview.append(img);}
-const lines=d.lignes||[],keys=Object.keys(lineLabels).filter(k=>['designation','quantite','page'].includes(k)||lines.some(l=>l[k]!=null));const table=$('articles-table');table.replaceChildren();if(lines.length){const thead=node('thead'),tr=node('tr');keys.forEach(k=>tr.append(node('th',lineLabels[k])));thead.append(tr);table.append(thead);const body=node('tbody');for(const line of lines){const row=node('tr');for(const key of keys){const cell=node('td',format(line[key]),line[key]==null?'missing':'');cell.dir='auto';row.append(cell);}body.append(row);}table.append(body);}else{const caption=node('caption','Aucune ligne structurée extraite. Consultez les alertes et le texte OCR.');table.append(caption);}
+const lines=d.lignes||[],keys=Object.keys(lineLabels).filter(k=>['designation','quantite','page'].includes(k)||lines.some(l=>l[k]!=null));const table=$('articles-table');table.replaceChildren();if(lines.length){const thead=node('thead'),tr=node('tr');keys.forEach(k=>tr.append(node('th',lineLabels[k],numericLineKeys.has(k)?'numeric-cell':'')));thead.append(tr);table.append(thead);const body=node('tbody');for(const line of lines){const row=node('tr');for(const key of keys){const cls=[line[key]==null?'missing':'',numericLineKeys.has(key)?'numeric-cell':''].filter(Boolean).join(' ');const cell=node('td',format(line[key]),cls);cell.dir='auto';row.append(cell);}body.append(row);}table.append(body);}else{const caption=node('caption','Aucune ligne structurée extraite. Consultez les alertes et le texte OCR.');table.append(caption);}
 $('article-count').textContent=lines.length;const alerts=[...(c.alertes||[])];if(job.avertissement_pdf)alerts.push(job.avertissement_pdf);if(job.sauvegarde && job.sauvegarde.etat==='echec')alerts.push(job.sauvegarde.message);$('alert-count').textContent=alerts.length;const list=$('alerts-list');list.replaceChildren();for(const a of alerts.length?alerts:['Aucune alerte enregistrée. Vérifiez les valeurs avec le document original.'])list.append(node('li',a));$('json-output').textContent=JSON.stringify(d,null,2);setTab('fields');}
 $('amounts-form').addEventListener('submit',async e=>{
  e.preventDefault();const id=currentId,version=viewVersion;const button=$('validate-amounts');button.disabled=true;
@@ -50,8 +65,10 @@ async function refreshRagStatus(){
  try{
   const s=await api('/api/rag/statut');
   const el=$('rag-index-status');
-  if(!el)return;
-  el.textContent=`Base SQLite : ${s.nombre_factures_base} facture(s) · Index FAISS (${s.modele}) : ${s.nombre_vecteurs} vecteur(s) (${s.nombre_factures_indexees} facture(s) indexée(s)).`;
+  if(el)el.textContent=`Base SQLite : ${s.nombre_factures_base} facture(s) · Index FAISS (${s.modele}) : ${s.nombre_vecteurs} vecteur(s) (${s.nombre_factures_indexees} facture(s) indexée(s)).`;
+  if($('kpi-factures'))$('kpi-factures').textContent=String(s.nombre_factures_base??'—');
+  if($('kpi-vecteurs'))$('kpi-vecteurs').textContent=String(s.nombre_vecteurs??'—');
+  if($('kpi-modele')&&s.modele)$('kpi-modele').textContent=s.modele;
  }catch{}
 }
 if($('rag-reindex'))$('rag-reindex').onclick=async()=>{
@@ -60,6 +77,8 @@ if($('rag-reindex'))$('rag-reindex').onclick=async()=>{
  try{
   const res=await api('/api/rag/indexer',{method:'POST',headers:{'Content-Type':'application/json','X-DocumentAI-Token':token},body:JSON.stringify({forcer:false})});
   if(el)el.textContent=`Index ${res.etat} : ${res.nombre_vecteurs} vecteur(s) pour ${res.nombre_factures} facture(s).`;
+  if($('kpi-factures'))$('kpi-factures').textContent=String(res.nombre_factures??'—');
+  if($('kpi-vecteurs'))$('kpi-vecteurs').textContent=String(res.nombre_vecteurs??'—');
  }catch(error){if(el)el.textContent=error.message;}
  finally{btn.disabled=false;}
 };
@@ -95,7 +114,7 @@ if($('global-rag-form'))$('global-rag-form').onsubmit=async e=>{
    const meta=[s.fournisseur,s.date_facture,s.type_source,s.page?`Page ${s.page}`:null,s.score!=null?`Score ${s.score}`:null].filter(Boolean).join(' · ');
    head.append(node('span',meta,'muted'));
    const openBtn=node('button','Ouvrir la facture','secondary');openBtn.type='button';
-   openBtn.onclick=()=>{openInvoice(s.facture_id);$('invoice-detail').scrollIntoView({behavior:'smooth'});};
+   openBtn.onclick=()=>{clearTimeout(pollTimer);viewVersion++;showSection('saved-invoices');openInvoice(s.facture_id);if($('invoice-detail').scrollIntoView)$('invoice-detail').scrollIntoView({behavior:'smooth'});};
    head.append(openBtn);
    li.append(head);
    const ext=node('p',s.extrait,'ocr-passage');ext.dir='auto';li.append(ext);
@@ -106,6 +125,8 @@ if($('global-rag-form'))$('global-rag-form').onsubmit=async e=>{
  }catch(error){status.textContent=error.message;}
  finally{submit.disabled=false;}
 };
+for(const btn of document.querySelectorAll('.nav-pill'))btn.onclick=()=>{clearTimeout(pollTimer);viewVersion++;showSection(btn.dataset.section);if(btn.dataset.section==='saved-invoices')refreshInvoices();if(btn.dataset.section==='hybrid-rag')refreshRagStatus();};
+for(const btn of document.querySelectorAll('[data-go-section]'))btn.onclick=()=>{clearTimeout(pollTimer);viewVersion++;showSection(btn.dataset.goSection);if(btn.dataset.goSection==='saved-invoices')refreshInvoices();if(btn.dataset.goSection==='hybrid-rag')refreshRagStatus();};
 (async()=>{try{const cfg=await api('/api/config');token=cfg.token;await refreshHistory();await refreshRagStatus();const id=localStorage.getItem('documentai_active');if(id&&/^[a-f0-9]{32}$/.test(id))await openJob(id);}catch(e){$('upload-error').textContent=e.message;$('upload-error').classList.remove('hidden');}})();
 
 // Consultation SQLite : independante du traitement et sans lancement d'extraction.
@@ -136,6 +157,7 @@ async function refreshInvoices(){
  finally{if(version===invoiceListVersion)button.disabled=false;}
 }
 async function openInvoice(id){
+ if(typeof showSection==='function')showSection('saved-invoices');
  clearInvoiceEditor();
  const version=++invoiceDetailVersion,detail=$('invoice-detail');detail.classList.remove('hidden');detail.setAttribute('aria-busy','true');
  $('invoice-fields').replaceChildren();$('invoice-articles').replaceChildren();$('invoice-detail-status').textContent='Chargement de la facture…';
@@ -252,29 +274,3 @@ $('invoice-rag-form').onsubmit=async event=>{
  }catch(error){if(detail===invoiceDetailVersion&&version===invoiceRagVersion)status.textContent=error.message;}
  finally{if(detail===invoiceDetailVersion&&version===invoiceRagVersion)status.setAttribute('aria-busy','false');}
 };
-document.addEventListener("DOMContentLoaded", () => {
-  const sections = ["hybrid-rag", "upload-view", "saved-invoices"];
-  const pills = Array.from(document.querySelectorAll(".nav-pill"));
-  const breadcrumb = document.getElementById("breadcrumb");
-
-  function afficherSection(targetId) {
-    if (!sections.includes(targetId)) return;
-    sections.forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.classList.toggle("hidden", id !== targetId);
-    });
-    const progress = document.getElementById("progress-view");
-    const result = document.getElementById("result-view");
-    if (targetId === "hybrid-rag" || targetId === "saved-invoices") {
-      if (progress) progress.classList.add("hidden");
-      if (result) result.classList.add("hidden");
-    }
-    pills.forEach((btn) => btn.classList.toggle("active", btn.dataset.section === targetId));
-    const activePill = pills.find((btn) => btn.dataset.section === targetId);
-    if (breadcrumb && activePill) breadcrumb.textContent = activePill.textContent.trim();
-  }
-
-  pills.forEach((btn) => btn.addEventListener("click", () => afficherSection(btn.dataset.section)));
-  const newDocBtn = document.getElementById("new-document");
-  if (newDocBtn) newDocBtn.addEventListener("click", () => afficherSection("upload-view"));
-});

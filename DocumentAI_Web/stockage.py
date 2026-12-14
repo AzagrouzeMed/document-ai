@@ -242,14 +242,14 @@ def nombre_vers_texte(valeur):
 
 
 def montant_vers_centimes(valeur):
-    """MAD/EUR seulement : conversion exacte et controle de la limite SQLite."""
+    """MAD/EUR seulement : conversion exacte en centimes, ou None si >2 decimales."""
     texte = nombre_vers_texte(valeur)
     if texte is None:
         return None
     # Decoupage textuel pour ne pas subir la precision du contexte Decimal.
     entier, _, fraction = texte.partition('.')
     if any(c != '0' for c in fraction[2:]):
-        raise ValueError('Le total contient plus de deux decimales significatives.')
+        return None
     signe = -1 if entier.startswith('-') else 1
     resultat = signe * (abs(int(entier)) * 100 + int((fraction + '00')[:2]))
     if not -(2**63) <= resultat < 2**63:
@@ -481,6 +481,51 @@ def corriger_champ(facture_id, champ, nouvelle_valeur, auteur=None, chemin_base=
                 facture_id=facture_id, champ=champ, ancienne_valeur=ligne[champ],
                 nouvelle_valeur=valeur, action='correction', auteur=auteur,
                 date_action=datetime.now(timezone.utc).isoformat()))
+
+
+def valider_montants_par_traitement(traitement_id, montants, auteur=None, chemin_base=None):
+    """Met a jour total_ht, montant_tva et total_ttc pour un traitement_id donne.
+
+    Retourne facture_id si la facture existe en base, sinon None.
+    Trace chaque champ dans validations sans modifier json_brut ni statut.
+    """
+    traitement_id = texte_ou_null(traitement_id)
+    if not traitement_id or not traitement_id.strip():
+        raise ValueError('Identifiant de traitement vide.')
+    if not isinstance(montants, dict) or not set(montants).issubset(set(CENTIMES)):
+        raise ValueError('Seuls total_ht, montant_tva et total_ttc sont autorises.')
+    auteur = texte_ou_null(auteur)
+    normalises = {champ: nombre_vers_texte(montants[champ]) for champ in CENTIMES if champ in montants}
+    if not normalises:
+        return None
+    with closing(ouvrir_connexion(chemin_base)) as connexion:
+        with connexion:
+            connexion.execute('BEGIN IMMEDIATE')
+            ligne = connexion.execute(
+                'SELECT * FROM factures WHERE traitement_id = ?', (traitement_id,)
+            ).fetchone()
+            if ligne is None:
+                return None
+            facture_id = ligne['id']
+            changements = {}
+            for champ, valeur in normalises.items():
+                changements[champ] = valeur
+                changements[champ + '_centimes'] = _centimes(valeur, ligne['devise'])
+            affectations = ', '.join(nom + ' = ?' for nom in changements)
+            connexion.execute(
+                f'UPDATE factures SET {affectations} WHERE id = ?',
+                (*changements.values(), facture_id),
+            )
+            horodatage = datetime.now(timezone.utc).isoformat()
+            for champ, valeur in normalises.items():
+                ancienne = ligne[champ]
+                action = 'confirmation' if ancienne == valeur else 'correction'
+                _inserer(connexion, 'validations', dict(
+                    facture_id=facture_id, champ=champ, ancienne_valeur=ancienne,
+                    nouvelle_valeur=valeur, action=action, auteur=auteur,
+                    date_action=horodatage,
+                ))
+            return facture_id
 
 
 def lire_validations(facture_id, chemin_base=None, *, lecture_seule=False):

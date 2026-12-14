@@ -4,6 +4,7 @@ Les moteurs sont isoles dans des sous-processus; la V6 historique reste intacte.
 """
 import argparse
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -79,31 +80,169 @@ def partial_header(raw,page):
     return values,proofs
 
 
-def ocr_document(source,run,lang):
-    from paddleocr import PaddleOCR
+def _est_paddle_indisponible(exc):
+    msg = str(exc).lower()
+    return isinstance(exc, (ImportError, ModuleNotFoundError)) or any(
+        tok in msg for tok in ('paddlepaddle', 'paddle_static', 'no module named')
+    )
+
+
+def _render_pages_for_ocr(source):
+    """Rend chaque page PDF ou image en PNG RGB pour un moteur OCR alternatif."""
+    import io
+    pil_image = importlib.import_module('PIL.Image')
+    pil_ops = importlib.import_module('PIL.ImageOps')
+    pages_bytes = []
+    if source.suffix.lower() == '.pdf':
+        pymupdf = importlib.import_module('pymupdf')
+        with pymupdf.open(source) as doc:
+            for pg in doc:
+                scale = min(2.5, 2600 / max(pg.rect.width, pg.rect.height, 1))
+                pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                im = pil_image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+                buf = io.BytesIO()
+                im.save(buf, format='PNG')
+                pages_bytes.append(buf.getvalue())
+    else:
+        with pil_image.open(source) as original:
+            n_frames = getattr(original, 'n_frames', 1)
+            for idx in range(n_frames):
+                original.seek(idx)
+                im = pil_ops.exif_transpose(original).convert('RGB')
+                buf = io.BytesIO()
+                im.save(buf, format='PNG')
+                pages_bytes.append(buf.getvalue())
+    return pages_bytes
+
+
+def _ocr_rapidocr(source, run, languages):
+    rapid_mod = importlib.import_module('rapidocr')
+    RapidOCR = rapid_mod.RapidOCR
+    LangRec = rapid_mod.LangRec
+    OCRVersion = rapid_mod.OCRVersion
+    ModelType = rapid_mod.ModelType
+    lang_map = {'fr': LangRec.LATIN, 'ar': LangRec.ARABIC}
+    page_imgs = _render_pages_for_ocr(source)
+    pages = {}
+    for language in languages:
+        print(f'OCR RapidOCR ({language}, ONNX) : chargement...', flush=True)
+        engine = RapidOCR(params={
+            'Rec.ocr_version': OCRVersion.PPOCRV5,
+            'Rec.lang_type': lang_map[language],
+            'Rec.model_type': ModelType.MOBILE,
+            'Global.use_cls': False,
+        })
+        for index, img_bytes in enumerate(page_imgs):
+            res = engine(img_bytes)
+            txts = [str(t) for t in (getattr(res, 'txts', None) or [])]
+            raw_boxes = getattr(res, 'boxes', None)
+            boxes = []
+            if raw_boxes is not None:
+                for poly in raw_boxes:
+                    xs = [p[0] for p in poly]
+                    ys = [p[1] for p in poly]
+                    boxes.append([int(round(min(xs))), int(round(min(ys))), int(round(max(xs))), int(round(max(ys)))])
+            if len(boxes) != len(txts):
+                boxes = boxes[:len(txts)] + [[0, 0, 0, 0]] * max(0, len(txts) - len(boxes))
+            scores = [float(s) for s in (getattr(res, 'scores', None) or [])]
+            path = run / 'ocr' / f'page_{index+1}_{language}.json'
+            path.parent.mkdir(exist_ok=True)
+            save(path, {
+                'rec_texts': txts,
+                'rec_boxes': boxes,
+                'rec_scores': scores,
+                'input_path': str(source),
+                'page_index': index,
+                'moteur_ocr': 'rapidocr_onnx',
+            })
+            pages.setdefault(index, {})[language] = path
+        del engine
+        import gc
+        gc.collect()
+    return pages
+
+
+def _ocr_repli_visuel(source, run, languages):
+    """Genere des archives OCR minimales (texte PDF natif ou vides) pour lecture visuelle directe."""
+    pages = {}
+    if source.suffix.lower() == '.pdf':
+        pymupdf = importlib.import_module('pymupdf')
+        with pymupdf.open(source) as doc:
+            for index, pg in enumerate(doc):
+                blocs = [b for b in pg.get_text('blocks') if len(b) >= 5 and str(b[4]).strip()]
+                txts = [str(b[4]).strip() for b in blocs]
+                boxes = [[int(round(b[0])), int(round(b[1])), int(round(b[2])), int(round(b[3]))] for b in blocs]
+                for language in languages:
+                    path = run / 'ocr' / f'page_{index+1}_{language}.json'
+                    path.parent.mkdir(exist_ok=True)
+                    save(path, {
+                        'rec_texts': txts,
+                        'rec_boxes': boxes,
+                        'input_path': str(source),
+                        'page_index': index,
+                        'moteur_ocr': 'pymupdf_texte_ou_visuel',
+                    })
+                    pages.setdefault(index, {})[language] = path
+    else:
+        pil_image = importlib.import_module('PIL.Image')
+        with pil_image.open(source) as original:
+            n_frames = getattr(original, 'n_frames', 1)
+        for index in range(n_frames):
+            for language in languages:
+                path = run / 'ocr' / f'page_{index+1}_{language}.json'
+                path.parent.mkdir(exist_ok=True)
+                save(path, {
+                    'rec_texts': [],
+                    'rec_boxes': [],
+                    'input_path': str(source),
+                    'page_index': index,
+                    'moteur_ocr': 'visuel_direct_sans_ocr',
+                })
+                pages.setdefault(index, {})[language] = path
+    return pages
+
+
+def ocr_document(source,run,lang,*,sans_llm=False):
+    os.environ.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK','True')
     pages={}
     languages=['fr','ar'] if lang=='auto' else [lang]
     recognizers={'fr':'latin_PP-OCRv5_mobile_rec','ar':'arabic_PP-OCRv5_mobile_rec'}
-    for language in languages:
-        print(f'OCR {language} : chargement...',flush=True)
-        model = PaddleOCR(
-            device="cpu",
-            text_detection_model_name="PP-OCRv5_mobile_det",
-            text_recognition_model_name=recognizers[language],
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-            enable_mkldnn=False,
-        )
-        for index,result in enumerate(model.predict(input=str(source))):
-            path=run/'ocr'/f'page_{index+1}_{language}.json';path.parent.mkdir(exist_ok=True)
-            result.save_to_json(str(path));raw=unwrap(read(path))
-            # Archive a stable source identity and page index for later grouping.
-            raw['input_path']=str(source);raw['page_index']=index;save(path,raw)
-            pages.setdefault(index,{})[language]=path
-        del model
-        import gc
-        gc.collect()
+    try:
+        PaddleOCR=importlib.import_module('paddleocr').PaddleOCR
+        for language in languages:
+            print(f'OCR {language} : chargement...',flush=True)
+            model = PaddleOCR(
+                device="cpu",
+                text_detection_model_name="PP-OCRv5_mobile_det",
+                text_recognition_model_name=recognizers[language],
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                enable_mkldnn=False,
+            )
+            for index,result in enumerate(model.predict(input=str(source))):
+                path=run/'ocr'/f'page_{index+1}_{language}.json';path.parent.mkdir(exist_ok=True)
+                result.save_to_json(str(path));raw=unwrap(read(path))
+                # Archive a stable source identity and page index for later grouping.
+                raw['input_path']=str(source);raw['page_index']=index;save(path,raw)
+                pages.setdefault(index,{})[language]=path
+            del model
+            import gc
+            gc.collect()
+    except Exception as paddle_err:
+        if not _est_paddle_indisponible(paddle_err):
+            raise
+        print(f'PaddleOCR indisponible ({paddle_err}); basculement vers RapidOCR (ONNX)...',flush=True)
+        try:
+            pages=_ocr_rapidocr(source,run,languages)
+        except Exception as rapid_err:
+            if sans_llm:
+                raise RuntimeError(
+                    f"OCR local indisponible (PaddleOCR: {paddle_err}; RapidOCR: {rapid_err}). "
+                    "Installez rapidocr ou utilisez un environnement Python 3.11 avec paddlepaddle."
+                ) from rapid_err
+            print(f'RapidOCR indisponible ({rapid_err}); repli visuel direct pour Gemini/VLM...',flush=True)
+            pages=_ocr_repli_visuel(source,run,languages)
     if not pages:raise ValueError('Aucune page OCR produite.')
     if lang=='auto' and any(set(v)!={'fr','ar'} for v in pages.values()):
         raise ValueError('Les lectures FR et AR ne couvrent pas les memes pages.')
@@ -284,7 +423,7 @@ def traiter_document(input_path=None,ocr_cache=None,output=None,lang='auto',sans
     doc_id='DOC-'+uuid.uuid4().hex[:12].upper()
     run=Path(output or ROOT/'results'/'documents').resolve()/doc_id;run.mkdir(parents=True,exist_ok=False)
     try:
-        pages=cached_pages([Path(p) for p in ocr_cache]) if ocr_cache else ocr_document(source,run,lang)
+        pages=cached_pages([Path(p) for p in ocr_cache]) if ocr_cache else ocr_document(source,run,lang,sans_llm=sans_llm)
         data,proofs,alerts,routes,partial=process_pages(pages,run,sans_llm,source)
         for key in FIELDS:data.setdefault(key,None)
         from moteur.extraction_vision import Line

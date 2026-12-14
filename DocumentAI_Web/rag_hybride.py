@@ -420,19 +420,18 @@ def _extraire_filtres_question(question: str, factures: list[dict]) -> dict:
         filtres['ice'] = m_ice.group(0)
 
     # 3. Fournisseur ou client connu present dans la question
-    meilleur_fourn = ('', 0)
-    meilleur_client = ('', 0)
+    # Format: (nom, exact_bool, longueur_match, texte_matche)
+    meilleurs = {'fournisseur': ('', False, 0, ''), 'client': ('', False, 0, '')}
     for f in factures:
-        for role, meilleur in (('fournisseur', meilleur_fourn), ('client', meilleur_client)):
+        for role in ('fournisseur', 'client'):
             nom = f.get(role)
             if not nom:
                 continue
             nom_norm = stockage.normaliser_texte_recherche(nom)
-            if len(nom_norm) >= 3 and nom_norm in q_norm and len(nom_norm) > meilleur[1]:
-                if role == 'fournisseur':
-                    meilleur_fourn = (nom, len(nom_norm))
-                else:
-                    meilleur_client = (nom, len(nom_norm))
+            courant = meilleurs[role]
+            if len(nom_norm) >= 3 and nom_norm in q_norm:
+                if (True, len(nom_norm)) > (courant[1], courant[2]):
+                    meilleurs[role] = (nom, True, len(nom_norm), nom_norm)
             else:
                 # Correspondance sur un mot distinctif (>=4 car) du nom du fournisseur/client
                 mots_nom = [
@@ -441,15 +440,23 @@ def _extraire_filtres_question(question: str, factures: list[dict]) -> dict:
                 ]
                 for mot in mots_nom:
                     if re.search(rf'(?<!\w){re.escape(mot)}(?!\w)', q_norm):
-                        if len(mot) > (meilleur_fourn[1] if role == 'fournisseur' else meilleur_client[1]):
-                            if role == 'fournisseur':
-                                meilleur_fourn = (nom, len(mot))
-                            else:
-                                meilleur_client = (nom, len(mot))
-    if meilleur_fourn[0]:
-        filtres['fournisseur'] = meilleur_fourn[0]
-    if meilleur_client[0] and meilleur_client[0] != meilleur_fourn[0]:
-        filtres['client'] = meilleur_client[0]
+                        if (False, len(mot)) > (courant[1], courant[2]):
+                            meilleurs[role] = (nom, False, len(mot), mot)
+                            courant = meilleurs[role]
+    mf = meilleurs['fournisseur']
+    mc = meilleurs['client']
+    # Evite d'ajouter un second filtre partiel base sur un mot deja couvert par l'autre role.
+    if mf[0] and mc[0]:
+        if mf[1] and not mc[1] and mc[3] in mf[3]:
+            mc = ('', False, 0, '')
+        elif mc[1] and not mf[1] and mf[3] in mc[3]:
+            mf = ('', False, 0, '')
+        elif not mf[1] and not mc[1] and mf[3] == mc[3]:
+            mc = ('', False, 0, '')
+    if mf[0]:
+        filtres['fournisseur'] = mf[0]
+    if mc[0] and mc[0] != mf[0]:
+        filtres['client'] = mc[0]
 
     # 4. Dates ISO, mois AAAA-MM, ou annee 20xx
     dates_iso = re.findall(r'\b(20\d{2}-\d{2}-\d{2})\b', question)
@@ -610,6 +617,12 @@ def rechercher_hybride(
         cibles = sql_res['factures'] if (filtres and sql_res['factures']) else toutes_factures
         if facture_id is not None:
             cibles = [f for f in cibles if f['id'] == facture_id]
+        if cibles and any('pages' not in f for f in cibles):
+            pages_par_id = {
+                f['id']: f.get('pages', [])
+                for f in stockage.lister_factures_avec_lignes(chemin_base, lecture_seule=True, inclure_pages=True)
+            }
+            cibles = [{**f, 'pages': pages_par_id.get(f['id'], [])} for f in cibles]
         for f in cibles:
             for chunk in construire_chunks_facture(f):
                 cid = chunk['chunk_id']
@@ -819,7 +832,19 @@ def poser_question_hybride(
                     'responseJsonSchema': schema,
                 },
             }
-            brut = gemini.request_json(f'/models/{modele}:generateContent', payload)
+            brut = None
+            derniere_erreur = None
+            for candidat_modele in gemini.modeles_cascade(modele):
+                try:
+                    brut = gemini.request_json(f'/models/{candidat_modele}:generateContent', payload)
+                    break
+                except RuntimeError as exc:
+                    derniere_erreur = exc
+                    if any(code in str(exc) for code in ('HTTP 503', 'HTTP 429', 'HTTP 404')):
+                        continue
+                    raise
+            if brut is None:
+                raise derniere_erreur or RuntimeError('Gemini indisponible.')
             candidat = brut['candidates'][0]
             if candidat.get('finishReason') != 'STOP':
                 raise ValueError('Réponse Gemini interrompue.')

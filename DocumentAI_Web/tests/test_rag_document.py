@@ -64,3 +64,28 @@ class RagTests(unittest.TestCase):
         for question in ['', 'a'*201]:
             self.assertEqual(self.demander(question).status_code,422)
         self.assertEqual(self.demander(identifiant=999999).status_code,404)
+
+    def test_cascade_modeles_sur_erreur_temporaire_et_arret_sur_401(self):
+        chemins=[]
+        def simule(path,payload=None):
+            chemins.append(path)
+            if len(chemins)==1:raise RuntimeError('Gemini HTTP 503 : service temporairement indisponible')
+            if len(chemins)==2:raise RuntimeError('Gemini HTTP 404 : modele introuvable')
+            return self.reponse()
+        with (
+            patch.object(gemini,'modeles_cascade',return_value=['m1','m2','m3']),
+            patch.object(gemini,'request_json',side_effect=simule),
+        ):
+            r=self.demander().json()
+        self.assertEqual(r['etat'],'reponse')
+        self.assertEqual(r['references'],['E1'])
+        self.assertEqual(chemins,['/models/m1:generateContent','/models/m2:generateContent','/models/m3:generateContent'])
+
+        chemins.clear()
+        with (
+            patch.object(gemini,'modeles_cascade',return_value=['m1','m2']),
+            patch.object(gemini,'request_json',side_effect=lambda p,payload=None:(chemins.append(p),(_ for _ in ()).throw(RuntimeError('Gemini HTTP 401 : cle API non autorisee')))),
+        ):
+            r2=self.demander().json()
+        self.assertEqual(r2['etat'],'generation_indisponible')
+        self.assertEqual(chemins,['/models/m1:generateContent'])

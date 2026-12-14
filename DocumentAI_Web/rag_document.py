@@ -11,6 +11,26 @@ Ne mets pas de numéros de page dans la réponse : le serveur affiche les pages.
 Retourne un objet JSON avec reponse (texte) et references (liste d'identifiants).'''
 
 
+CODES_CASCADE = ('HTTP 503', 'HTTP 429', 'HTTP 404')
+
+
+def _appeler_gemini_cascade(payload, modele_principal):
+    brut = None
+    derniere_erreur = None
+    for candidat in gemini.modeles_cascade(modele_principal):
+        try:
+            brut = gemini.request_json(f'/models/{candidat}:generateContent', payload)
+            break
+        except RuntimeError as exc:
+            derniere_erreur = exc
+            if any(code in str(exc) for code in CODES_CASCADE):
+                continue
+            raise
+    if brut is None:
+        raise derniere_erreur or RuntimeError('Gemini indisponible.')
+    return brut
+
+
 def generer(question, passages):
     _, modele = gemini.configuration()
     schema={'type':'object','properties':{
@@ -22,10 +42,10 @@ def generer(question, passages):
         'contents':[{'role':'user','parts':[{'text':json.dumps({
             'question':question,'extraits':[{'id':p['id'],'texte':p['passage']} for p in passages]},ensure_ascii=False)}]}],
         'generationConfig':{'temperature':0,'responseMimeType':'application/json','responseJsonSchema':schema}}
-    brut=gemini.request_json(f'/models/{modele}:generateContent',payload)
+    brut=_appeler_gemini_cascade(payload, modele)
     candidat=brut['candidates'][0]
     if candidat.get('finishReason')!='STOP':raise ValueError('Réponse interrompue')
-    resultat=json.loads(''.join(p.get('text','') for p in candidat['content']['parts']))
+    resultat=json.loads(''.join(p.get('text','') for p in candidat['content']['parts'] if not p.get('thought')))
     if not isinstance(resultat,dict) or set(resultat)!={'reponse','references'}:
         raise ValueError('Réponse invalide')
     refs=resultat['references']

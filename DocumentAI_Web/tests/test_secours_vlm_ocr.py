@@ -207,6 +207,77 @@ class ResilienceEtSecoursTests(unittest.TestCase):
         self.assertEqual(data['lignes'][0]['prix_unitaire'], 106.43)
         self.assertEqual(data['lignes'][0]['montant_ht'], 851.44)
 
+    def test_secours_ocr_si_paddlepaddle_absent(self):
+        from PIL import Image
+        img_path = self.base / 'sample.png'
+        Image.new('RGB', (120, 60), color='white').save(img_path)
+        run_dir = self.base / 'run_rapid'
+        run_dir.mkdir()
+
+        class FakePaddle:
+            def __init__(self, **kwargs):
+                raise RuntimeError("Engine 'paddle_static' is unavailable because dependency 'paddlepaddle' is not installed.")
+
+        class FakeRapidRes:
+            txts = ['FACTURE N° 2026-01', 'Total TTC 120,00 MAD']
+            boxes = [[[10, 10], [200, 10], [200, 30], [10, 30]], [[10, 40], [220, 40], [220, 60], [10, 60]]]
+            scores = [0.99, 0.98]
+
+        class FakeRapidOCR:
+            def __init__(self, params=None):
+                self.params = params
+
+            def __call__(self, img_bytes):
+                return FakeRapidRes()
+
+        class FakeLang:
+            LATIN = 'latin'
+            ARABIC = 'arabic'
+
+        class FakeVer:
+            PPOCRV5 = 'PP-OCRv5'
+
+        class FakeModel:
+            MOBILE = 'mobile'
+
+        fake_paddle_mod = type('M', (), {'PaddleOCR': FakePaddle})
+        fake_rapid_mod = type('M', (), {
+            'RapidOCR': FakeRapidOCR, 'LangRec': FakeLang, 'OCRVersion': FakeVer, 'ModelType': FakeModel,
+        })
+        orig_import = pipeline.importlib.import_module
+
+        def sim_import(name, *args, **kwargs):
+            if name == 'paddleocr':
+                return fake_paddle_mod
+            if name == 'rapidocr':
+                return fake_rapid_mod
+            return orig_import(name, *args, **kwargs)
+
+        with patch.object(pipeline.importlib, 'import_module', side_effect=sim_import):
+            pages = pipeline.ocr_document(img_path, run_dir, 'auto')
+        self.assertEqual(set(pages[0].keys()), {'fr', 'ar'})
+        fr_json = json.loads(pages[0]['fr'].read_text(encoding='utf-8'))
+        self.assertEqual(fr_json['moteur_ocr'], 'rapidocr_onnx')
+        self.assertEqual(fr_json['rec_texts'], ['FACTURE N° 2026-01', 'Total TTC 120,00 MAD'])
+        self.assertEqual(fr_json['rec_boxes'][0], [10, 10, 200, 30])
+        self.assertEqual(fr_json['page_index'], 0)
+
+        # Si RapidOCR echoue aussi : mode VLM -> repli visuel direct ; mode sans_llm -> RuntimeError clair.
+        def sim_import_sans_rapid(name, *args, **kwargs):
+            if name == 'paddleocr':
+                return fake_paddle_mod
+            if name == 'rapidocr':
+                raise ModuleNotFoundError("No module named 'rapidocr'")
+            return orig_import(name, *args, **kwargs)
+
+        run_vis = self.base / 'run_vis'
+        run_vis.mkdir()
+        with patch.object(pipeline.importlib, 'import_module', side_effect=sim_import_sans_rapid):
+            pages_vis = pipeline.ocr_document(img_path, run_vis, 'fr', sans_llm=False)
+            self.assertEqual(json.loads(pages_vis[0]['fr'].read_text(encoding='utf-8'))['moteur_ocr'], 'visuel_direct_sans_ocr')
+            with self.assertRaises(RuntimeError):
+                pipeline.ocr_document(img_path, self.base / 'run_fail', 'fr', sans_llm=True)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -260,6 +260,156 @@ class RagHybrideTests(unittest.TestCase):
         self.assertEqual(r_filtre.status_code, 200)
         self.assertEqual(len(r_filtre.json()['factures']), 1)
 
+    def test_repli_lexical_charge_pages_ocr_si_faiss_indisponible(self):
+        with patch.object(rag_hybride, 'synchroniser_index', side_effect=ModuleNotFoundError("No module named 'faiss'")):
+            res = rag_hybride.rechercher_hybride(
+                'Quelles sont les conditions de paiement par virement 30 jours ?',
+                self.base,
+                self.index_dir,
+            )
+        self.assertFalse(res['moteur_vectoriel']['actif'])
+        ocr_sources = [s for s in res['sources'] if s['type_source'] == 'page_ocr']
+        self.assertTrue(ocr_sources, 'Le repli lexical doit charger et explorer les pages OCR.')
+        self.assertTrue(any('virement' in s['extrait'].lower() for s in ocr_sources))
+
+    def test_cascade_modeles_gemini_et_repli_secours_local(self):
+        chemins = []
+        gemini_ok = {
+            'candidates': [{
+                'finishReason': 'STOP',
+                'content': {'parts': [{'text': json.dumps({
+                    'reponse': 'Paiement par virement à 30 jours.',
+                    'references': ['S1'],
+                })}]},
+            }]
+        }
+
+        def simule(path, payload=None):
+            chemins.append(path)
+            if len(chemins) == 1:
+                raise RuntimeError('Gemini HTTP 503 : service temporairement indisponible')
+            return gemini_ok
+
+        with (
+            patch.object(rag_hybride, 'synchroniser_index', side_effect=ModuleNotFoundError("No module named 'faiss'")),
+            patch.object(gemini, 'configuration', return_value=('cle-fictive', 'modele-principal')),
+            patch.object(gemini, 'modeles_cascade', return_value=['modele-principal', 'modele-secours']),
+            patch.object(gemini, 'request_json', side_effect=simule),
+        ):
+            rep = rag_hybride.poser_question_hybride(
+                'Paiement par virement 30 jours ?',
+                self.base,
+                self.index_dir,
+                utiliser_llm=True,
+            )
+        self.assertEqual(rep['etat'], 'reponse')
+        self.assertEqual(rep['references'], ['S1'])
+        self.assertEqual(chemins, ['/models/modele-principal:generateContent', '/models/modele-secours:generateContent'])
+
+        # Si toute la cascade echoue -> repli deterministe secours_local.
+        chemins.clear()
+        with (
+            patch.object(rag_hybride, 'synchroniser_index', side_effect=ModuleNotFoundError("No module named 'faiss'")),
+            patch.object(gemini, 'configuration', return_value=('cle-fictive', 'modele-principal')),
+            patch.object(gemini, 'modeles_cascade', return_value=['m1', 'm2']),
+            patch.object(gemini, 'request_json', side_effect=RuntimeError('Gemini HTTP 429 : quota atteint')),
+        ):
+            rep2 = rag_hybride.poser_question_hybride(
+                'Quel est le total TTC ?',
+                self.base,
+                self.index_dir,
+                utiliser_llm=True,
+            )
+        self.assertEqual(rep2['etat'], 'secours_local')
+        self.assertEqual(rep2['calculs']['par_devise']['MAD']['total_ttc'], '1800.60')
+
+    def test_rag_endpoints_non_bloquants_hors_boucle_async(self):
+        import asyncio
+        import threading
+
+        async def asgi_call(method, path, body=None, headers=None):
+            raw_headers = [(b'host', b'127.0.0.1')]
+            for k, v in (headers or {}).items():
+                raw_headers.append((k.lower().encode(), v.encode()))
+            payload = json.dumps(body).encode('utf-8') if body is not None else b''
+            if body is not None:
+                raw_headers.append((b'content-type', b'application/json'))
+            scope = {
+                'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                'method': method, 'scheme': 'http', 'path': path, 'raw_path': path.encode(),
+                'query_string': b'', 'headers': raw_headers,
+                'client': ('127.0.0.1', 1234), 'server': ('127.0.0.1', 8000),
+            }
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {'type': 'http.request', 'body': payload, 'more_body': False}
+                return {'type': 'http.disconnect'}
+
+            status = None
+            chunks = []
+
+            async def send(msg):
+                nonlocal status
+                if msg['type'] == 'http.response.start':
+                    status = msg['status']
+                elif msg['type'] == 'http.response.body':
+                    chunks.append(msg.get('body', b''))
+
+            await web.app(scope, receive, send)
+            return status, json.loads(b''.join(chunks).decode('utf-8'))
+
+        async def verifier_non_blocage(endpoint, body, cible, retour):
+            boucle_thread = threading.current_thread().ident
+            threads_travail = []
+            demarre = threading.Event()
+            debloquer = threading.Event()
+
+            def lent(*args, **kwargs):
+                threads_travail.append(threading.current_thread().ident)
+                demarre.set()
+                debloquer.wait(timeout=5)
+                return retour
+
+            with patch.object(rag_hybride, cible, side_effect=lent):
+                tache = asyncio.create_task(
+                    asgi_call('POST', endpoint, body=body, headers={'X-DocumentAI-Token': web.TOKEN})
+                )
+                while not demarre.is_set():
+                    await asyncio.sleep(0.01)
+                # La boucle event loop doit repondre a /api/config pendant que le thread worker attend.
+                st_cfg, _ = await asgi_call('GET', '/api/config')
+                self.assertEqual(st_cfg, 200)
+                debloquer.set()
+                st_rag, _ = await tache
+                self.assertEqual(st_rag, 200)
+            self.assertTrue(threads_travail)
+            self.assertNotEqual(threads_travail[0], boucle_thread)
+
+        asyncio.run(verifier_non_blocage(
+            '/api/rag/indexer', {}, 'synchroniser_index',
+            {'etat': 'a_jour', 'modele': 'test', 'nombre_factures': 2, 'nombre_vecteurs': 4},
+        ))
+        asyncio.run(verifier_non_blocage(
+            '/api/rag/question', {'question': 'Total TTC ?'}, 'poser_question_hybride',
+            {'etat': 'secours_local', 'reponse': 'OK', 'references': [], 'calculs': {}, 'sources': []},
+        ))
+
+    def test_filtre_fournisseur_exact_sans_faux_client_homonyme(self):
+        factures_test = [
+            {'fournisseur': 'الريف للتوريدات', 'client': 'صفاء للخدمات', 'numero_document': 'DEMO-2025-00008'},
+            {'fournisseur': 'صفاء للتوريدات', 'client': 'الريف للخدمات', 'numero_document': 'DEMO-2025-00001'},
+        ]
+        res = rag_hybride._extraire_filtres_question(
+            'ما هي المواد الموجودة في فاتورة الريف للتوريدات وما هو المبلغ الإجمالي؟',
+            factures_test,
+        )
+        self.assertEqual(res['filtres'].get('fournisseur'), 'الريف للتوريدات')
+        self.assertNotIn('client', res['filtres'])
+
 
 if __name__ == '__main__':
     unittest.main()

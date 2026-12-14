@@ -1,6 +1,9 @@
 """Chunking structure et indexation vectorielle ChromaDB (FR, AR, bilingue)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import gc
+import importlib
 import os
 import threading
 from pathlib import Path
@@ -44,7 +47,7 @@ def _charger_embedder(*, local_files_only: bool = False):
         except Exception:
             pass
 
-        from sentence_transformers import SentenceTransformer
+        SentenceTransformer = importlib.import_module('sentence_transformers').SentenceTransformer
 
         kwargs: dict[str, Any] = {'device': 'cpu'}
         if local_files_only:
@@ -183,16 +186,30 @@ def chunker_facture(
     return chunks
 
 
-def _collection_chroma(chroma_dir: Path | str | None = None):
-    import chromadb
+@contextmanager
+def _session_chroma(chroma_dir: Path | str | None = None):
+    chromadb = importlib.import_module('chromadb')
 
     dossier = Path(chroma_dir) if chroma_dir is not None else chroma_dir_par_defaut()
     dossier.mkdir(parents=True, exist_ok=True)
     client = chromadb.PersistentClient(path=str(dossier))
-    return client.get_or_create_collection(
-        name=COLLECTION_NOM,
-        metadata={'hnsw:space': 'cosine'},
-    )
+    collection = None
+    try:
+        collection = client.get_or_create_collection(
+            name=COLLECTION_NOM,
+            metadata={'hnsw:space': 'cosine'},
+        )
+        yield collection
+    finally:
+        try:
+            if hasattr(client, '_system') and client._system is not None:
+                client._system.stop()
+            if hasattr(client, 'clear_system_cache'):
+                client.clear_system_cache()
+        except Exception:
+            pass
+        del collection, client
+        gc.collect()
 
 
 def indexer_facture(
@@ -207,19 +224,19 @@ def indexer_facture(
     """Genere les chunks d'une facture et les met a jour dans ChromaDB."""
     chunks = chunker_facture(donnees, doc_id=doc_id, source_fichier=source_fichier)
     identifiant = chunks[0]['metadonnees']['doc_id']
-    collection = _collection_chroma(chroma_dir)
-    collection.delete(where={'doc_id': identifiant})
     embeddings = encoder_textes(
         [c['texte'] for c in chunks],
         embedder=embedder,
         local_files_only=local_files_only,
     )
-    collection.upsert(
-        ids=[c['id'] for c in chunks],
-        documents=[c['texte'] for c in chunks],
-        metadatas=[c['metadonnees'] for c in chunks],
-        embeddings=embeddings,
-    )
+    with _session_chroma(chroma_dir) as collection:
+        collection.delete(where={'doc_id': identifiant})
+        collection.upsert(
+            ids=[c['id'] for c in chunks],
+            documents=[c['texte'] for c in chunks],
+            metadatas=[c['metadonnees'] for c in chunks],
+            embeddings=embeddings,
+        )
     return {'doc_id': identifiant, 'nombre_chunks': len(chunks)}
 
 
@@ -238,24 +255,25 @@ def indexer_lot(
         tous_chunks.extend(chunks)
         doc_ids.append(chunks[0]['metadonnees']['doc_id'])
 
-    collection = _collection_chroma(chroma_dir)
     if not tous_chunks:
+        with _session_chroma(chroma_dir):
+            pass
         return {'nombre_factures': 0, 'nombre_chunks': 0, 'modele': modele_embedding_nom()}
-
-    for did in set(doc_ids):
-        collection.delete(where={'doc_id': did})
 
     embeddings = encoder_textes(
         [c['texte'] for c in tous_chunks],
         embedder=embedder,
         local_files_only=local_files_only,
     )
-    collection.upsert(
-        ids=[c['id'] for c in tous_chunks],
-        documents=[c['texte'] for c in tous_chunks],
-        metadatas=[c['metadonnees'] for c in tous_chunks],
-        embeddings=embeddings,
-    )
+    with _session_chroma(chroma_dir) as collection:
+        for did in set(doc_ids):
+            collection.delete(where={'doc_id': did})
+        collection.upsert(
+            ids=[c['id'] for c in tous_chunks],
+            documents=[c['texte'] for c in tous_chunks],
+            metadatas=[c['metadonnees'] for c in tous_chunks],
+            embeddings=embeddings,
+        )
     return {
         'nombre_factures': len(set(doc_ids)),
         'nombre_chunks': len(tous_chunks),
@@ -276,19 +294,19 @@ def rechercher_similaires(
     dossier = Path(chroma_dir) if chroma_dir is not None else chroma_dir_par_defaut()
     if not dossier.exists():
         return []
-    collection = _collection_chroma(dossier)
-    total = collection.count()
-    if total == 0:
-        return []
-    q_emb = encoder_textes([requete], embedder=embedder, local_files_only=local_files_only)
-    kwargs: dict[str, Any] = {
-        'query_embeddings': q_emb,
-        'n_results': min(top_k, total),
-        'include': ['documents', 'metadatas', 'distances'],
-    }
-    if where:
-        kwargs['where'] = where
-    res = collection.query(**kwargs)
+    with _session_chroma(dossier) as collection:
+        total = collection.count()
+        if total == 0:
+            return []
+        q_emb = encoder_textes([requete], embedder=embedder, local_files_only=local_files_only)
+        kwargs: dict[str, Any] = {
+            'query_embeddings': q_emb,
+            'n_results': min(top_k, total),
+            'include': ['documents', 'metadatas', 'distances'],
+        }
+        if where:
+            kwargs['where'] = where
+        res = collection.query(**kwargs)
     ids = (res.get('ids') or [[]])[0]
     docs = (res.get('documents') or [[]])[0]
     metas = (res.get('metadatas') or [[]])[0]
@@ -308,9 +326,10 @@ def statistiques_chroma(chroma_dir: Path | str | None = None) -> dict:
     dossier = Path(chroma_dir) if chroma_dir is not None else chroma_dir_par_defaut()
     if not dossier.exists():
         return {'chemin': str(dossier), 'nombre_chunks': 0, 'modele': modele_embedding_nom()}
-    collection = _collection_chroma(dossier)
+    with _session_chroma(dossier) as collection:
+        count = int(collection.count())
     return {
         'chemin': str(dossier),
-        'nombre_chunks': int(collection.count()),
+        'nombre_chunks': count,
         'modele': modele_embedding_nom(),
     }

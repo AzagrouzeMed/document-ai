@@ -176,5 +176,96 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
  const html=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
  assert.ok(/id="invoice-answer" dir="auto"/.test(html));
  assert.ok(/id="invoice-search-query" type="search" dir="auto"/.test(html));
- console.log('OK: consultation, corrections, structured questions, OCR search, safe text, errors, stale responses.');
+ // Navigation globale des 5 sections et ouverture d'une facture depuis le RAG.
+ class NavElement extends Element{
+  constructor(tag){
+   super(tag);this.dataset={};this.listeners={};this.scrolled=false;
+   this.classList={
+    add:c=>this.classes.add(c),
+    remove:c=>this.classes.delete(c),
+    toggle:(c,force)=>{const on=force===undefined?!this.classes.has(c):Boolean(force);if(on)this.classes.add(c);else this.classes.delete(c);return on;},
+   };
+  }
+  addEventListener(type,fn){(this.listeners[type]??=[]).push(fn);}
+  scrollIntoView(){this.scrolled=true;}
+ }
+ const navElements=new Map();
+ const navGet=id=>{if(!navElements.has(id))navElements.set(id,new NavElement('div'));return navElements.get(id);};
+ const ALL_SECTIONS=['hybrid-rag','upload-view','progress-view','result-view','saved-invoices'];
+ for(const id of ALL_SECTIONS)navGet(id);
+ for(const id of ['upload-view','progress-view','result-view','saved-invoices','invoice-detail'])navGet(id).classList.add('hidden');
+ const navPills=[
+  {section:'hybrid-rag',label:'Assistant RAG (FR / AR)',active:true},
+  {section:'upload-view',label:'Extraction',active:false},
+  {section:'saved-invoices',label:'Factures enregistrées',active:false},
+ ].map(p=>{const b=new NavElement('button');b.dataset.section=p.section;b.textContent=p.label;if(p.active)b.classList.add('active');return b;});
+ const spinner=new NavElement('div');
+ const storage=new Map();
+ const ragInvoice={id:7,numero_document:'F-RAG-07',fournisseur:'Fournisseur RAG',client:'Client RAG',date_facture:'2026-11-01',devise:'MAD',statut:'a_verifier',total_ttc:'120.00',lignes:[],champs_modifiables:['fournisseur']};
+ const jobId='a'.repeat(32);
+ const navContext=vm.createContext({
+  document:{
+   getElementById:navGet,
+   createElement:tag=>new NavElement(tag),
+   querySelector:sel=>sel==='.spinner'?spinner:null,
+   querySelectorAll:sel=>sel==='.nav-pill'?navPills:[],
+  },
+  localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
+  navigator:{clipboard:{writeText:async()=>{}}},
+  FormData:class{append(){}},
+  fetch:async (url,options)=>{
+   const ok=data=>({ok:true,json:async()=>data});
+   if(url==='/api/config')return ok({token:'nav-token'});
+   if(url==='/api/traitements')return ok([]);
+   if(url==='/api/rag/statut')return ok({nombre_factures_base:1,modele:'bge-m3',nombre_vecteurs:2,nombre_factures_indexees:1});
+   if(url==='/api/factures')return ok([ragInvoice]);
+   if(url===`/api/factures/${ragInvoice.id}`)return ok(ragInvoice);
+   if(url===`/api/factures/${ragInvoice.id}/historique`)return ok([]);
+   if(url==='/api/rag/question'&&options?.method==='POST'){
+    return ok({message:'OK',reponse:'Facture F-RAG-07',calculs:{nombre_factures:1,par_devise:{}},
+     sources:[{id:'S1',citee:true,facture_id:ragInvoice.id,numero_document:'F-RAG-07',fournisseur:'Fournisseur RAG',date_facture:'2026-11-01',type_source:'facture',score:0.9,extrait:'Total 120 MAD'}]});
+   }
+   if(url===`/api/traitements/${jobId}`)return ok({id:jobId,nom_fichier:'demo.pdf',etat:'termine',pdf_disponible:false});
+   if(url===`/api/traitements/${jobId}/resultat`)return ok({document:{document_id:'DOC-1',statut:'a_verifier',type_document:'facture',pages_traitees:[1],lignes:[],total_ttc:120,devise:'MAD'},controles:{alertes:[]},montants_validation:null});
+   throw Error('URL inattendue: '+url);
+  },
+  encodeURIComponent,setTimeout,clearTimeout,Intl,Date,URL,
+ });
+ vm.runInContext(source,navContext);
+ await flush();await flush();
+ const visible=()=>ALL_SECTIONS.filter(id=>!navGet(id).classes.has('hidden'));
+ const activePill=()=>navPills.filter(b=>b.classes.has('active')).map(b=>b.dataset.section);
+ assert.deepEqual(visible(),['hybrid-rag']);
+ assert.deepEqual(activePill(),['hybrid-rag']);
+ // Navigation via les onglets principaux : une seule section visible a la fois.
+ navPills[1].onclick();
+ assert.deepEqual(visible(),['upload-view']);
+ assert.deepEqual(activePill(),['upload-view']);
+ navPills[2].onclick();await flush();
+ assert.deepEqual(visible(),['saved-invoices']);
+ assert.deepEqual(activePill(),['saved-invoices']);
+ navPills[0].onclick();await flush();
+ assert.deepEqual(visible(),['hybrid-rag']);
+ assert.deepEqual(activePill(),['hybrid-rag']);
+ // Ouverture d'un traitement depuis l'historique sans superposition avec #hybrid-rag.
+ await vm.runInContext(`openJob('${jobId}')`,navContext);await flush();await flush();
+ assert.deepEqual(visible(),['result-view']);
+ assert.deepEqual(activePill(),['upload-view']);
+ // Retour a l'upload via Nouveau document.
+ navGet('new-document').onclick();await flush();
+ assert.deepEqual(visible(),['upload-view']);
+ assert.deepEqual(activePill(),['upload-view']);
+ // Recherche RAG puis clic sur "Ouvrir la facture" -> bascule vers #saved-invoices + #invoice-detail visible.
+ navPills[0].onclick();await flush();
+ navGet('global-rag-query').value='total F-RAG-07';
+ await navGet('global-rag-form').onsubmit({preventDefault(){}});
+ const openFromRag=all(navGet('global-rag-sources')).find(e=>e.tag==='button'&&e.textContent==='Ouvrir la facture');
+ assert.ok(openFromRag,'Bouton Ouvrir la facture introuvable');
+ openFromRag.onclick();await flush();await flush();
+ assert.deepEqual(visible(),['saved-invoices']);
+ assert.deepEqual(activePill(),['saved-invoices']);
+ assert.equal(navGet('invoice-detail').classes.has('hidden'),false);
+ assert.equal(navGet('invoice-detail').scrolled,true);
+ assert.ok(text(navGet('invoice-fields')).includes('F-RAG-07'));
+ console.log('OK: consultation, corrections, structured questions, OCR search, navigation, RAG open, safe text, errors, stale responses.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
