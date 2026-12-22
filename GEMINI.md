@@ -2,8 +2,6 @@
 
 ## 1. Objectif du Projet
 Application web locale d'extraction structurée, de validation comptable et de recherche intelligente (**RAG hybride**) sur des factures et devis marocains/internationaux (**Français, Arabe, Bilingue**) aux formats PDF et image.
-- **Contrainte stricte :** Aucun entraînement ou fine-tuning de modèle. Utilisation exclusive d'OCR (`PaddleOCR`), de VLM (`Gemini API` avec sortie JSON structurée, secours local `Ollama` et secours OCR local), et d'un moteur RAG hybride (**SQLite + FAISS**).
-
 ## 2. Architecture Active & Environnement
 - **OS & Shell :** Windows (PowerShell).
 - **Environnement Python :** utiliser l'environnement virtuel unique du projet (`.venv-documentai` s'il est configuré, sinon `.venv`) sans jamais créer d'environnement virtuel secondaire.

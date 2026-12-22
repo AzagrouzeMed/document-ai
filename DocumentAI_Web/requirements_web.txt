@@ -13,3 +13,7 @@ python-dotenv>=1,<2
 faiss-cpu>=1.8,<2
 chromadb>=1,<2
 sentence-transformers>=3,<7
+scikit-learn>=1.5,<2
+joblib>=1.4,<2
+prometheus-client>=0.20,<1
+prometheus-fastapi-instrumentator>=7,<9

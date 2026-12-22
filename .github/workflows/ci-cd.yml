@@ -1,0 +1,243 @@
+name: DocumentAI MLOps CI-CT-Performance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: documentai-mlops-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: DocumentAI_Web
+
+jobs:
+  # ======================================
+  # JOB 1 : CODE QUALITY (Ruff + Black)
+  # ======================================
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install quality tools
+        run: pip install ruff black
+
+      - name: Ruff check
+        run: ruff check .
+
+      - name: Black check
+        run: black --check .
+
+  # ======================================
+  # JOB 2 : UNIT TESTS (Pytest + Coverage + UI Node)
+  # ======================================
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install fastapi uvicorn python-multipart pypdf reportlab arabic-reshaper python-bidi pydantic Pillow PyMuPDF python-dotenv scikit-learn joblib prometheus-client prometheus-fastapi-instrumentator pytest pytest-cov httpx
+
+      - name: Run Pytest with XML coverage and JUnit report
+        run: |
+          python -m pytest -v \
+            tests/test_mlops_api.py \
+            tests/test_detection_doublons.py \
+            tests/test_reranker_rag.py \
+            tests/test_dashboard_decision.py \
+            tests/test_export_et_suppression.py \
+            tests/test_lot_a_fiabilite.py \
+            tests/test_lot_b_dashboard_ocr.py \
+            tests/test_chat_et_preuve_visuelle.py \
+            tests/test_validation_donnees.py \
+            tests/test_stockage.py \
+            tests/test_factures_web.py \
+            tests/test_corrections_factures_web.py \
+            tests/test_questions_factures_web.py \
+            tests/test_validation_montants_web.py \
+            --cov=moteur.detection_doublons \
+            --cov=moteur.reranker_rag \
+            --cov=moteur.validation_donnees \
+            --cov=export_comptable \
+            --cov=stockage \
+            --cov=app \
+            --cov-report=xml:coverage.xml \
+            --junitxml=pytest-report.xml
+
+      - name: Run Node UI safety tests
+        run: node tests/test_factures_ui.cjs
+
+      - name: Save test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            DocumentAI_Web/coverage.xml
+            DocumentAI_Web/pytest-report.xml
+
+  # ======================================
+  # JOB 3 : SONARQUBE QUALITY GATE
+  # ======================================
+  sonarqube:
+    needs: [quality, tests]
+    runs-on: ubuntu-latest
+    if: ${{ vars.ENABLE_SONARQUBE == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-reports
+          path: DocumentAI_Web
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: DocumentAI_Web
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # ======================================
+  # JOB 4 : CONTINUOUS TRAINING (MLflow)
+  # ======================================
+  training:
+    needs: [quality, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install training dependencies
+        run: pip install scikit-learn joblib numpy mlflow
+
+      - name: Train and validate RandomForest models (MLflow)
+        run: python -m moteur.train_mlops
+
+      - name: Save trained models
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-models
+          path: |
+            DocumentAI_Web/data/modele_doublons_rf.joblib
+            DocumentAI_Web/data/modele_doublons_meta.json
+            DocumentAI_Web/data/modele_reranker_rf.joblib
+            DocumentAI_Web/data/modele_reranker_meta.json
+
+      - name: Save MLflow reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-reports
+          path: |
+            DocumentAI_Web/mlflow.db
+            DocumentAI_Web/mlruns/
+
+  # ======================================
+  # JOB 5 : PERFORMANCE TESTS (Apache JMeter)
+  # ======================================
+  performance:
+    needs: [training]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install runtime dependencies
+        run: pip install fastapi uvicorn python-multipart pypdf reportlab arabic-reshaper python-bidi pydantic Pillow PyMuPDF python-dotenv scikit-learn joblib prometheus-client prometheus-fastapi-instrumentator
+
+      - name: Download trained models
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-models
+          path: DocumentAI_Web/data
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install JMeter
+        run: |
+          curl -fSL https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz -o jmeter.tgz
+          tar -xzf jmeter.tgz
+
+      - name: Start FastAPI
+        run: |
+          nohup python -m uvicorn app:app --host 127.0.0.1 --port 8000 > api.log 2>&1 &
+          for i in {1..30}; do
+            if curl -fs http://127.0.0.1:8000/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat api.log
+          exit 1
+
+      - name: Execute JMeter
+        run: |
+          apache-jmeter-5.6.3/bin/jmeter \
+            -n \
+            -t performance/test.jmx \
+            -l results.jtl \
+            -e \
+            -o jmeter-report
+
+      - name: Validate performance (Error <= 1%, P95 <= 500ms)
+        run: python performance/check_results.py results.jtl
+
+      - name: Save performance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-reports
+          path: |
+            DocumentAI_Web/results.jtl
+            DocumentAI_Web/jmeter-report/
+            DocumentAI_Web/api.log
+
+      - name: Prepare validated package for deployment team
+        run: |
+          mkdir -p release/data
+          cp -r app.py stockage.py rag_hybride.py rag_document.py rapport_pdf.py export_comptable.py traitement_document.py lancer_web.py requirements_web.txt moteur static assets release/
+          cp data/modele_*.joblib data/modele_*.json release/data/
+
+      - name: Save validated application package
+        uses: actions/upload-artifact@v4
+        with:
+          name: application
+          path: DocumentAI_Web/release/
+
+  # JOB 6 : DEPLOYMENT — laisse a l'equipe / membre charge du deploiement Azure.

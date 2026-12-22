@@ -37,6 +37,7 @@
    <button type="button" class="nav-pill active" data-section="hybrid-rag">Assistant RAG (FR / AR)</button>
    <button type="button" class="nav-pill" data-section="upload-view">Extraction</button>
    <button type="button" class="nav-pill" data-section="saved-invoices">Factures enregistrées</button>
+   <button type="button" class="nav-pill" data-section="dashboard-view">Tableau de bord</button>
   </nav>
   <span class="version">LOCAL · GEMINI API</span>
  </header>
@@ -66,41 +67,36 @@
    <div class="panel rag-workspace">
     <div class="panel-title">
      <div>
-      <h2 id="hybrid-rag-title">Recherche &amp; Assistant RAG hybride (FR / AR)</h2>
+      <h2 id="hybrid-rag-title">Conversation &amp; Assistant RAG hybride (FR / AR)</h2>
       <p id="rag-index-status" class="muted mono-note" role="status" aria-live="polite"></p>
      </div>
-     <button id="rag-reindex" class="secondary" type="button">Actualiser l’index vectoriel</button>
+     <div class="form-inline-actions" style="margin-top:0">
+      <button id="rag-new-chat" class="secondary" type="button">＋ Nouvelle conversation</button>
+      <button id="rag-rf-metrics-btn" class="secondary" type="button">Métriques Re-ranker RF</button>
+      <button id="rag-reindex" class="secondary" type="button">Actualiser l’index vectoriel</button>
+     </div>
+    </div>
+    <div id="rag-rf-metrics-panel" class="rf-metrics-panel hidden"></div>
+
+    <div id="global-rag-results" class="rag-chat-shell" aria-live="polite">
+     <div id="rag-chat-welcome" class="rag-chat-welcome">
+      <p class="muted">Posez une question en français ou en arabe, puis enchaînez librement vos questions de suivi. Les preuves s’affichent directement sur l’image de la facture avec un <strong>cadre rouge</strong>.</p>
+      <div class="rag-examples" aria-label="Exemples de requêtes">
+       <span class="examples-label mono">EXEMPLES</span>
+       <button type="button" class="chip rag-example" data-q="Quelles sont les conditions de paiement ou de livraison mentionnées sur la facture DEMO-2025-00029 ?">Conditions &amp; preuve visuelle</button>
+       <button type="button" class="chip rag-example" data-q="Quel est le total HT, TVA et TTC de toutes les factures enregistrées ?">Total HT / TVA / TTC global</button>
+       <button type="button" class="chip rag-example" data-q="ما هي الفواتير المسجلة وما هو المبلغ الإجمالي؟" dir="rtl">سؤال بالعربية</button>
+      </div>
+     </div>
+     <div id="global-rag-sources" class="rag-chat-thread" aria-label="Fil de conversation RAG"></div>
     </div>
 
-    <form id="global-rag-form" class="rag-global-form">
-     <input id="global-rag-query" type="search" dir="auto" maxlength="500" placeholder="Ex. Quel est le total TTC par fournisseur ? / ما هو المبلغ الإجمالي للفواتير؟" required>
-     <button id="global-rag-submit" class="primary" type="submit">Rechercher · اسأل</button>
+    <p id="global-rag-status" class="status-line" role="status"></p>
+
+    <form id="global-rag-form" class="rag-global-form rag-chat-composer">
+     <input id="global-rag-query" type="search" dir="auto" maxlength="500" placeholder="Posez votre question ou poursuivez la conversation… / اطرح سؤالك هنا" required>
+     <button id="global-rag-submit" class="primary" type="submit">Envoyer · اسأل</button>
     </form>
-
-    <div class="rag-examples" aria-label="Exemples de requêtes">
-     <span class="examples-label mono">EXEMPLES</span>
-     <button type="button" class="chip rag-example" data-q="Quel est le total HT, TVA et TTC de toutes les factures enregistrées ?">Total HT / TVA / TTC global</button>
-     <button type="button" class="chip rag-example" data-q="Quelles factures concernent SAFA Fournitures ou ATLAS ?">Factures par fournisseur</button>
-     <button type="button" class="chip rag-example" data-q="ما هي الفواتير المسجلة وما هو المبلغ الإجمالي؟" dir="rtl">سؤال بالعربية</button>
-    </div>
-
-    <div id="global-rag-results" class="rag-results-stack hidden" aria-live="polite">
-     <div class="rag-summary-card">
-      <div class="subcard-head">
-       <h3>Synthèse &amp; calculs vérifiés</h3>
-       <p id="global-rag-status" class="status-line" role="status"></p>
-      </div>
-      <div id="global-rag-answer" class="rag-answer" dir="auto"></div>
-      <div id="global-rag-calculs" class="rag-calculs"></div>
-     </div>
-     <div class="rag-sources-card">
-      <div class="subcard-head">
-       <h3>Sources documentaires citées</h3>
-       <span class="muted">Cliquez sur « Ouvrir la facture » pour vérifier la fiche complète</span>
-      </div>
-      <ul id="global-rag-sources" class="rag-sources-list" aria-label="Documents sources cités"></ul>
-     </div>
-    </div>
    </div>
   </section>
 
@@ -211,6 +207,14 @@
     <span>Contrôlez les valeurs avec le document original, consultez les alertes et validez les montants HT / TVA / TTC pour mettre à jour SQLite.</span>
    </div>
 
+   <div id="duplicate-banner" class="duplicate-banner hidden" role="alert" aria-live="polite">
+    <div class="duplicate-head">
+     <strong>DOUBLON PROBABLE · RANDOMFOREST</strong>
+     <span id="duplicate-summary"></span>
+    </div>
+    <ul id="duplicate-matches" class="duplicate-list"></ul>
+   </div>
+
    <div class="metrics">
     <div><small>TYPE DE DOCUMENT</small><strong id="metric-type">—</strong></div>
     <div><small>PAGES TRAITÉES</small><strong id="metric-pages" class="mono">—</strong></div>
@@ -246,7 +250,19 @@
      <section class="panel preview preview-sticky">
       <div class="panel-title">
        <h2>Document original</h2>
-       <a id="open-source" class="secondary btn-sm" target="_blank" rel="noopener">Ouvrir dans un onglet ↗</a>
+       <div class="form-inline-actions" style="margin-top:0">
+        <button id="toggle-ocr-overlay" class="secondary btn-sm" type="button">Afficher les zones OCR</button>
+        <a id="open-source" class="secondary btn-sm" target="_blank" rel="noopener">Ouvrir ↗</a>
+       </div>
+      </div>
+      <div id="ocr-overlay-bar" class="ocr-overlay-bar hidden">
+       <div class="ocr-overlay-controls">
+        <button id="ocr-prev-page" class="secondary btn-sm" type="button">← Préc.</button>
+        <span id="ocr-page-label" class="mono">Page 1 / 1</span>
+        <button id="ocr-next-page" class="secondary btn-sm" type="button">Suiv. →</button>
+        <select id="ocr-lang-select" aria-label="Lecture OCR"></select>
+       </div>
+       <p id="ocr-hover-info" class="muted ocr-hover-info" dir="auto">Cliquez sur un champ extrait à gauche ou survolez une zone encadrée pour inspecter la preuve OCR.</p>
       </div>
       <div id="source-preview"></div>
      </section>
@@ -303,9 +319,43 @@
 
    <div class="panel invoices-list-card">
     <div class="panel-title">
-     <h2>Catalogue des factures</h2>
-     <p id="invoices-status" class="status-line" role="status" aria-live="polite"></p>
+     <div>
+      <h2>Catalogue des factures</h2>
+      <p id="invoices-status" class="status-line" role="status" aria-live="polite"></p>
+     </div>
+     <div class="downloads">
+      <a id="export-invoices-xlsx" class="primary btn-sm" href="/api/factures/export/xlsx" download>↓ Excel (.xlsx)</a>
+      <a id="export-invoices-csv" class="secondary btn-sm" href="/api/factures/export/csv" download>↓ CSV</a>
+     </div>
     </div>
+
+    <form id="invoices-filter-form" class="invoices-filter-form" aria-label="Filtrer les factures">
+     <input id="filter-fournisseur" type="search" dir="auto" placeholder="Fournisseur (FR / AR)…">
+     <input id="filter-client" type="search" dir="auto" placeholder="Client (FR / AR)…">
+     <input id="filter-article" type="search" dir="auto" placeholder="Article / désignation…">
+     <input id="filter-numero" type="search" dir="auto" placeholder="Numéro ou ICE (15 ch.)…">
+     <input id="filter-date-debut" type="date" aria-label="Date de début">
+     <input id="filter-date-fin" type="date" aria-label="Date de fin">
+     <select id="filter-devise" aria-label="Devise">
+      <option value="">Toutes devises</option>
+      <option value="MAD">MAD</option>
+      <option value="EUR">EUR</option>
+      <option value="SAR">SAR</option>
+      <option value="USD">USD</option>
+     </select>
+     <select id="filter-statut" aria-label="Statut">
+      <option value="">Tous statuts</option>
+      <option value="a_verifier">À vérifier</option>
+      <option value="partiel">Partiel</option>
+     </select>
+     <div class="filter-actions">
+      <button id="apply-invoices-filter" class="primary btn-sm" type="submit">Filtrer</button>
+      <button id="reset-invoices-filter" class="secondary btn-sm" type="button">Réinitialiser</button>
+     </div>
+    </form>
+
+    <div id="invoices-kpi-bar" class="rag-calc-grid hidden" aria-live="polite"></div>
+
     <div class="table-scroll"><table id="invoices-table" aria-label="Factures enregistrées"></table></div>
    </div>
 
@@ -318,7 +368,18 @@
        <h3 id="invoice-detail-title">Détail de la facture</h3>
        <p id="invoice-detail-status" class="muted" role="status" aria-live="polite"></p>
       </div>
-      <button id="edit-invoice" class="primary hidden" type="button">Corriger un champ d’en-tête</button>
+      <div class="form-inline-actions" style="margin-top:0">
+       <button id="edit-invoice" class="primary hidden" type="button">Corriger un champ d’en-tête</button>
+       <button id="delete-invoice" class="danger hidden" type="button">Supprimer</button>
+      </div>
+     </div>
+
+     <div id="delete-invoice-confirm" class="delete-confirm hidden" role="alert">
+      <span>Supprimer définitivement cette facture (et ses lignes/OCR) de SQLite ?</span>
+      <div class="form-inline-actions" style="margin-top:0">
+       <button id="confirm-delete-invoice" class="danger btn-sm" type="button">Confirmer la suppression</button>
+       <button id="cancel-delete-invoice" class="secondary btn-sm" type="button">Annuler</button>
+      </div>
      </div>
 
      <form id="invoice-edit-form" class="hidden invoice-edit-form">
@@ -352,8 +413,24 @@
      <div class="table-scroll"><table id="invoice-articles" aria-label="Articles de la facture"></table></div>
     </div>
 
-    <!-- Carte C : Questions structurées + Recherche OCR + QA documentaire -->
+    <!-- Carte C : Questions structurées + Détection de doublons (RandomForest) + Recherche OCR + QA documentaire -->
     <div class="detail-qa-stack">
+     <section id="invoice-duplicates" class="panel invoice-duplicates hidden" aria-labelledby="invoice-duplicates-title">
+      <div class="panel-title">
+       <div>
+        <h3 id="invoice-duplicates-title">Détection de doublons flous (RandomForest)</h3>
+        <p class="muted">Compare cette facture aux autres factures SQLite sur 10 critères FR/AR tolérants au bruit OCR.</p>
+       </div>
+       <div class="form-inline-actions" style="margin-top:0">
+        <button id="check-invoice-duplicates" class="primary" type="button">Vérifier les doublons</button>
+        <button id="show-rf-metrics" class="secondary" type="button">Métriques RandomForest</button>
+       </div>
+      </div>
+      <p id="invoice-duplicates-status" class="status-line" role="status" aria-live="polite" aria-busy="false"></p>
+      <ul id="invoice-duplicates-list" class="duplicate-list" aria-label="Doublons probables détectés"></ul>
+      <div id="rf-metrics-panel" class="rf-metrics-panel hidden"></div>
+     </section>
+
      <section id="invoice-questions" class="panel invoice-questions hidden" aria-labelledby="invoice-questions-title">
       <div class="panel-title">
        <div>
@@ -406,6 +483,111 @@
      </div>
      <div class="table-scroll"><table id="invoice-history" aria-label="Historique des corrections"></table></div>
     </div>
+   </div>
+  </section>
+
+  <!-- 6. TABLEAU DE BORD ANALYTIQUE -->
+  <section id="dashboard-view" class="section-view hidden" aria-labelledby="dashboard-title">
+   <div class="hero-header">
+    <div class="hero-copy">
+     <div class="eyebrow"><span></span> PILOTAGE FINANCIER &amp; IA · 100 % HORS-LIGNE</div>
+     <h1 id="dashboard-title" class="editorial-title">Tableau de bord <span class="accent">analytique</span>.</h1>
+     <p class="intro">Vue consolidée des montants exacts SQLite, répartition mensuelle, Top fournisseurs, alertes doublons RandomForest et santé des modèles IA/ML.</p>
+    </div>
+    <div class="hero-actions">
+     <button id="refresh-dashboard" class="secondary" type="button">↻ Actualiser le tableau de bord</button>
+     <a class="primary" href="/api/factures/export/xlsx" download>↓ Exporter Excel (.xlsx)</a>
+    </div>
+   </div>
+
+   <p id="dashboard-status" class="status-line" role="status" aria-live="polite"></p>
+
+   <div class="status-strip dashboard-kpis" aria-label="Indicateurs clés">
+    <div><small>FACTURES ARCHIVÉES</small><strong id="dash-kpi-factures" class="mono">—</strong></div>
+    <div><small>TAUX DE CONFIRMATION</small><strong id="dash-kpi-confirmation" class="mono">—</strong></div>
+    <div><small>TAUX DE RÈGLEMENT</small><strong id="dash-kpi-reglement" class="mono">—</strong></div>
+    <div><small>DOUBLONS DÉTECTÉS (RF)</small><strong id="dash-kpi-doublons" class="mono">—</strong></div>
+   </div>
+
+   <!-- Recommandations automatiques d'aide a la decision -->
+   <div id="dash-recommendations" class="dash-reco-grid" aria-label="Recommandations décisionnelles"></div>
+
+   <!-- Cockpit tresorerie : A confirmer / Confirmees / Reglees / Litige -->
+   <section class="panel dash-workflow-panel">
+    <div class="panel-title">
+     <div>
+      <h3>Cycle de confirmation &amp; suivi de trésorerie</h3>
+      <p class="muted">Répartition en temps réel des engagements confirmés, factures réglées et montants à décaisser</p>
+     </div>
+     <span id="dash-kpi-lignes" class="badge-soft mono">—</span>
+    </div>
+    <div id="dash-workflow-bar" class="workflow-bar" aria-label="Répartition visuelle des factures par état"></div>
+    <div id="dash-workflow-cards" class="workflow-cards-grid"></div>
+   </section>
+
+   <!-- File interactive de decisions & reglements rapides -->
+   <section class="panel dash-actions-panel">
+    <div class="panel-title">
+     <div>
+      <h3>Actions prioritaires &amp; décisions rapides</h3>
+      <p class="muted">Confirmez une facture, marquez-la réglée ou bloquez un litige en un clic (historique tracé dans SQLite).</p>
+     </div>
+     <div id="dash-workflow-tabs" class="workflow-filter-tabs" role="tablist">
+      <button type="button" class="chip active" data-wf-filter="tous">Toutes</button>
+      <button type="button" class="chip" data-wf-filter="a_confirmer">À confirmer</button>
+      <button type="button" class="chip" data-wf-filter="confirmee">Confirmées (à payer)</button>
+      <button type="button" class="chip" data-wf-filter="reglee">Réglées</button>
+      <button type="button" class="chip" data-wf-filter="litige">Litige</button>
+     </div>
+    </div>
+    <div class="table-scroll"><table id="dash-actions-table" aria-label="File de décisions comptables"></table></div>
+   </section>
+
+   <div id="dash-devises" class="rag-calc-grid"></div>
+
+   <div class="dashboard-charts-grid">
+    <section class="panel">
+     <div class="panel-title">
+      <div>
+       <h3>Évolution mensuelle (Total TTC)</h3>
+       <p class="muted">Agrégation exacte en Decimal par mois et devise</p>
+      </div>
+     </div>
+     <div id="dash-monthly-chart" class="bar-chart-vertical"></div>
+    </section>
+
+    <section class="panel">
+     <div class="panel-title">
+      <div>
+       <h3>Top fournisseurs</h3>
+       <p class="muted">Cumul TTC décroissant (FR / AR)</p>
+      </div>
+     </div>
+     <div id="dash-suppliers-chart" class="bar-chart-horizontal"></div>
+    </section>
+   </div>
+
+   <div class="dashboard-charts-grid">
+    <section class="panel">
+     <div class="panel-title">
+      <div>
+       <h3>Alertes Doublons (RandomForest)</h3>
+       <p class="muted">Paires suspectes identifiées automatiquement dans SQLite</p>
+      </div>
+     </div>
+     <ul id="dash-duplicates-list" class="duplicate-list"></ul>
+    </section>
+
+    <section class="panel">
+     <div class="panel-title">
+      <div>
+       <h3>Santé des moteurs IA &amp; Échéances</h3>
+       <p class="muted">SQLite WAL · FAISS · 2× RandomForest · Gemini / Ollama</p>
+      </div>
+     </div>
+     <div id="dash-health-grid" class="dash-health-grid"></div>
+     <ul id="dash-echeances-list" class="dash-echeances-list"></ul>
+    </section>
    </div>
   </section>
  </div>

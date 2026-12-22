@@ -13,6 +13,7 @@ import re
 import threading
 import uuid
 from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ import numpy as np
 
 import stockage
 from moteur import extraction_gemini as gemini
+from moteur import reranker_rag
 
 MODELE_EMBEDDING_DEFAUT = 'BAAI/bge-m3'
 TAILLE_CHUNK_OCR = 900
@@ -29,6 +31,7 @@ _MODEL_LOCK = threading.Lock()
 _INDEX_LOCK = threading.Lock()
 _EMBEDDER: Any = None
 _EMBEDDER_NAME: str | None = None
+_FAISS_CACHE: dict[str, Any] = {'dossier': None, 'faiss_mtime': None, 'chunks_mtime': None, 'index': None, 'chunks': None}
 
 
 def modele_embedding_nom() -> str:
@@ -219,7 +222,7 @@ def construire_chunks_facture(facture: dict) -> list[dict]:
             ('taux_tva', 'TVA %'),
         ):
             if ligne.get(cle) is not None:
-                suffix = f" {devise}".strip() if 'montant' in cle or 'prix' in cle else ''
+                suffix = f" {devise}" if (devise and ('montant' in cle or 'prix' in cle)) else ''
                 details.append(f"{lib} : {ligne[cle]}{suffix}")
         chunks.append({
             **base_meta,
@@ -262,6 +265,36 @@ def _chemins_index(dossier_index: Path):
         dossier_index / 'chunks.json',
         dossier_index / 'meta.json',
     )
+
+
+def _charger_index_faiss_en_memoire(dossier_index: Path):
+    """Lit faiss.index et chunks.json avec cache memoire invalide sur mtime."""
+    import faiss
+
+    faiss_path, chunks_path, _ = _chemins_index(dossier_index)
+    if not (faiss_path.is_file() and chunks_path.is_file()):
+        return None, None
+    cle = str(dossier_index.resolve())
+    f_mtime = faiss_path.stat().st_mtime
+    c_mtime = chunks_path.stat().st_mtime
+    with _INDEX_LOCK:
+        if (
+            _FAISS_CACHE['index'] is not None
+            and _FAISS_CACHE['dossier'] == cle
+            and _FAISS_CACHE['faiss_mtime'] == f_mtime
+            and _FAISS_CACHE['chunks_mtime'] == c_mtime
+        ):
+            return _FAISS_CACHE['index'], _FAISS_CACHE['chunks']
+        index = faiss.read_index(str(faiss_path))
+        chunks = json.loads(chunks_path.read_text(encoding='utf-8'))
+        _FAISS_CACHE.update(
+            dossier=cle,
+            faiss_mtime=f_mtime,
+            chunks_mtime=c_mtime,
+            index=index,
+            chunks=chunks,
+        )
+        return index, chunks
 
 
 def statut_index(chemin_base: Path, dossier_index: Path) -> dict:
@@ -382,6 +415,13 @@ def synchroniser_index(
             tmp_faiss.unlink(missing_ok=True)
 
         _ecrire_atomique_texte(chunks_path, json.dumps(chunks_finaux, ensure_ascii=False))
+        _FAISS_CACHE.update(
+            dossier=str(dossier_index.resolve()),
+            faiss_mtime=faiss_path.stat().st_mtime,
+            chunks_mtime=chunks_path.stat().st_mtime,
+            index=index_final,
+            chunks=chunks_finaux,
+        )
         _ecrire_atomique_texte(
             meta_path,
             json.dumps(
@@ -407,21 +447,52 @@ def _extraire_filtres_question(question: str, factures: list[dict]) -> dict:
     q_norm = stockage.normaliser_texte_recherche(question)
     filtres: dict[str, Any] = {}
 
-    # 1. Numero de document explicite (ex: DEMO-2025-00039, FACT-001, F-001)
+    # 1. Numero de document explicite (exact puis tolerant aux fautes/zeros oublies)
     for f in factures:
         num = f.get('numero_document')
         if num and stockage.normaliser_texte_recherche(num) in q_norm:
             filtres['numero_document'] = num
             break
+    if 'numero_document' not in filtres:
+        jetons_code = re.findall(r'[a-z0-9][a-z0-9\-_/]{4,}', q_norm)
+        meilleur_num = ('', 0.0)
+        for jc in jetons_code:
+            if not re.search(r'\d', jc):
+                continue
+            m_tail_q = re.search(r'(\d+)$', jc)
+            tail_q = str(int(m_tail_q.group(1))) if m_tail_q else ''
+            for f in factures:
+                num = f.get('numero_document')
+                if not num:
+                    continue
+                n_norm = stockage.normaliser_texte_recherche(num)
+                m_tail_n = re.search(r'(\d+)$', n_norm)
+                tail_n = str(int(m_tail_n.group(1))) if m_tail_n else ''
+                if tail_q and tail_n and tail_q != tail_n:
+                    continue
+                ratio = SequenceMatcher(None, re.sub(r'[^a-z0-9]', '', jc), re.sub(r'[^a-z0-9]', '', n_norm)).ratio()
+                if ratio >= 0.84 and ratio > meilleur_num[1]:
+                    meilleur_num = (num, ratio)
+        if meilleur_num[0]:
+            filtres['numero_document'] = meilleur_num[0]
 
     # 2. ICE a 15 chiffres
     m_ice = re.search(r'\b\d{15}\b', question)
     if m_ice:
         filtres['ice'] = m_ice.group(0)
 
-    # 3. Fournisseur ou client connu present dans la question
+    # 3. Fournisseur ou client connu present dans la question (exact puis tolerant aux fautes)
     # Format: (nom, exact_bool, longueur_match, texte_matche)
+    mots_generiques = {
+        'sarl', 'sas', 'sa', 'ste', 'societe', 'entreprise', 'services', 'service',
+        'fournitures', 'fourniture', 'شركه', 'مؤسسه', 'للخدمات', 'للتوريدات',
+    }
+    mots_question_long = [
+        m for m in re.findall(r'[^\W_]+', q_norm, flags=re.UNICODE)
+        if len(m) >= 4 and not m.isdigit() and m not in mots_generiques
+    ]
     meilleurs = {'fournisseur': ('', False, 0, ''), 'client': ('', False, 0, '')}
+    meilleurs_flous = {'fournisseur': ('', 0.0, ''), 'client': ('', 0.0, '')}
     for f in factures:
         for role in ('fournisseur', 'client'):
             nom = f.get(role)
@@ -436,13 +507,25 @@ def _extraire_filtres_question(question: str, factures: list[dict]) -> dict:
                 # Correspondance sur un mot distinctif (>=4 car) du nom du fournisseur/client
                 mots_nom = [
                     m for m in nom_norm.split()
-                    if len(m) >= 4 and m not in {'sarl', 'sas', 'sa', 'ste', 'societe', 'entreprise', 'services', 'service', 'شركه', 'مؤسسه', 'للخدمات'}
+                    if len(m) >= 4 and m not in mots_generiques
                 ]
                 for mot in mots_nom:
                     if re.search(rf'(?<!\w){re.escape(mot)}(?!\w)', q_norm):
                         if (False, len(mot)) > (courant[1], courant[2]):
                             meilleurs[role] = (nom, False, len(mot), mot)
                             courant = meilleurs[role]
+                    else:
+                        # Tolerance orthographique (ex. "Bhaja" -> "BAHJA", "Safaa" -> "SAFA")
+                        for mq in mots_question_long:
+                            if abs(len(mq) - len(mot)) > 2:
+                                continue
+                            ratio = SequenceMatcher(None, mq, mot).ratio()
+                            seuil = 0.80 if mq[0] == mot[0] else 0.85
+                            if ratio >= seuil and ratio > meilleurs_flous[role][1]:
+                                meilleurs_flous[role] = (nom, ratio, mot)
+    for role in ('fournisseur', 'client'):
+        if not meilleurs[role][0] and meilleurs_flous[role][0]:
+            meilleurs[role] = (meilleurs_flous[role][0], False, len(meilleurs_flous[role][2]), meilleurs_flous[role][2])
     mf = meilleurs['fournisseur']
     mc = meilleurs['client']
     # Evite d'ajouter un second filtre partiel base sur un mot deja couvert par l'autre role.
@@ -514,8 +597,45 @@ def _score_lexical(question_norm: str, texte: str) -> float:
     if not mots:
         return 0.0
     texte_norm = stockage.normaliser_texte_recherche(texte)
-    hits = sum(1 for m in set(mots) if m in texte_norm)
-    return hits / len(set(mots))
+    mots_uniques = set(mots)
+    tokens_texte = [t for t in re.findall(r'[^\W_]+', texte_norm, flags=re.UNICODE) if len(t) >= 4]
+    score_total = 0.0
+    for m in mots_uniques:
+        if m in texte_norm:
+            score_total += 1.0
+        elif len(m) >= 5 and tokens_texte:
+            if any(
+                abs(len(t) - len(m)) <= 2 and SequenceMatcher(None, m, t).ratio() >= 0.80
+                for t in tokens_texte
+            ):
+                score_total += 0.85
+    return score_total / len(mots_uniques)
+
+
+def _heriter_contexte_conversation(question: str, filtres: dict, historique: list[dict] | None) -> dict:
+    """Herite du numero_document ou fournisseur precedent si la question est une relance."""
+    if not historique:
+        return filtres
+    if any(k in filtres for k in ('numero_document', 'fournisseur', 'client', 'ice')):
+        return filtres
+    q_norm = stockage.normaliser_texte_recherche(question)
+    marqueurs_relance = (
+        'cette facture', 'ce document', 'celle ci', 'celui ci', 'ce fournisseur', 'ce client',
+        'meme facture', 'dessus', 'y a t il', 'et quel', 'et quelle', 'et quels', 'et quelles',
+        'et combien', 'et les', 'et le', 'et la', 'son ', 'sa ', 'ses ', 'leur ',
+        'هذه الفاتوره', 'نفس الفاتوره', 'هذا المورد', 'هذا الزبون', 'فيها', 'منها', 'وكم', 'وما',
+    )
+    est_relance = any(m in q_norm for m in marqueurs_relance) or len(q_norm.split()) <= 5
+    if not est_relance:
+        return filtres
+    for msg in reversed(historique):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get('numero_document'):
+            return {**filtres, 'numero_document': str(msg['numero_document'])}
+        if msg.get('fournisseur'):
+            return {**filtres, 'fournisseur': str(msg['fournisseur'])}
+    return filtres
 
 
 def rechercher_hybride(
@@ -526,6 +646,7 @@ def rechercher_hybride(
     facture_id: int | None = None,
     top_k: int = 8,
     embedder=None,
+    historique: list[dict] | None = None,
 ) -> dict:
     """Execute la recherche hybride (SQLite exact + FAISS BAAI/bge-m3 + score lexical)."""
     if not Path(chemin_base).exists():
@@ -550,7 +671,7 @@ def rechercher_hybride(
         }
 
     analyse = _extraire_filtres_question(question, toutes_factures)
-    filtres = dict(analyse['filtres'])
+    filtres = _heriter_contexte_conversation(question, dict(analyse['filtres']), historique)
     if facture_id is not None:
         filtres['facture_id'] = facture_id
 
@@ -582,21 +703,19 @@ def rechercher_hybride(
     candidats: dict[str, dict] = {}
     try:
         sync_info = synchroniser_index(chemin_base, dossier_index, embedder=embedder)
-        faiss_path, chunks_path, _ = _chemins_index(dossier_index)
-        if faiss_path.is_file() and chunks_path.is_file():
-            import faiss
-
-            index = faiss.read_index(str(faiss_path))
-            chunks = json.loads(chunks_path.read_text(encoding='utf-8'))
+        index, chunks = _charger_index_faiss_en_memoire(dossier_index)
+        if index is not None and chunks:
             q_vec = encoder_textes([question], embedder=embedder)
             k_search = min(len(chunks), max(top_k * 4, 24))
             scores, indices = index.search(q_vec, k_search)
-            moteur_vec.update(actif=True, nombre_vecteurs=len(chunks), etat_sync=sync_info.get('etat'))
+            moteur_vec.update(actif=True, nombre_vecteurs=len(chunks), etat_sync=sync_info.get('etat'), cache_memoire=True)
             for score, idx in zip(scores[0], indices[0]):
                 if idx < 0 or idx >= len(chunks):
                     continue
                 chunk = chunks[idx]
                 if facture_id is not None and chunk.get('facture_id') != facture_id:
+                    continue
+                if factures_sql_ids and ('numero_document' in filtres or 'ice' in filtres) and chunk.get('facture_id') not in factures_sql_ids:
                     continue
                 cid = chunk['chunk_id']
                 vec_score = float(score)
@@ -638,8 +757,26 @@ def rechercher_hybride(
                     'score': score_hybride,
                 }
 
+    reranker_info = {'actif': False, 'modele': 'RandomForestClassifier (Learning-to-Rank)', 'diagnostic': None}
+    valeurs_candidats = list(candidats.values())
+    if valeurs_candidats:
+        try:
+            chemin_rr = dossier_index.parent / 'modele_reranker_rf.joblib'
+            valeurs_candidats = reranker_rag.reranker_candidats(
+                question,
+                valeurs_candidats,
+                a_filtres_sql=bool(filtres),
+                factures_sql_ids=factures_sql_ids,
+                est_calcul=bool(analyse['est_calcul']),
+                chemin_modele=chemin_rr,
+            )
+            reranker_info['actif'] = True
+        except Exception as exc:
+            reranker_info['diagnostic'] = f'{type(exc).__name__}: {exc}'
+    moteur_vec['reranker'] = reranker_info
+
     classes = sorted(
-        candidats.values(),
+        valeurs_candidats,
         key=lambda c: (c['score'], 1 if c['type_source'] == 'facture' else 0),
         reverse=True,
     )[:top_k]
@@ -662,6 +799,7 @@ def rechercher_hybride(
             'langue': c.get('langue'),
             'score': c['score'],
             'score_vectoriel': c.get('score_vectoriel'),
+            'score_reranker': c.get('score_reranker'),
             'extrait': c['texte'],
         })
 
@@ -746,6 +884,181 @@ def _reponse_secours(question: str, langue: str, recherche: dict) -> tuple[str, 
     return '\n'.join(lignes_rep), refs
 
 
+def _generer_rag_ollama(contexte: dict, schema: dict) -> dict | None:
+    """Repli LLM 100 % local via Ollama (/api/chat) pour la synthese RAG citee."""
+    from urllib.request import Request, urlopen
+
+    if not gemini.ollama_disponible(timeout=1.0):
+        return None
+    modele = os.environ.get('OLLAMA_RAG_MODEL', '').strip() or gemini.ollama_modele()
+    payload = {
+        'model': modele,
+        'stream': False,
+        'format': schema,
+        'messages': [
+            {'role': 'system', 'content': SYSTEM_RAG_HYBRIDE},
+            {'role': 'user', 'content': json.dumps(contexte, ensure_ascii=False)},
+        ],
+        'options': {'temperature': 0, 'num_ctx': 8192, 'num_predict': 1024},
+        'keep_alive': '5m',
+    }
+    req = Request(
+        gemini.ollama_url() + '/api/chat',
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    with urlopen(req, timeout=120) as resp:
+        brut = json.loads(resp.read())
+    contenu = brut.get('message', {}).get('content', '')
+    return json.loads(contenu) if contenu else None
+
+
+_MOTS_METIER_RAG = (
+    'facture', 'factures', 'devis', 'total', 'totaux', 'somme', 'montant', 'montants',
+    'ht', 'ttc', 'tva', 'fournisseur', 'fournisseurs', 'client', 'clients', 'ice',
+    'date', 'echeance', 'article', 'articles', 'produit', 'produits', 'ligne', 'lignes',
+    'paiement', 'reglement', 'livraison', 'cheque', 'virement', 'doublon', 'mad', 'eur', 'sar',
+    'combien', 'calcul', 'moyenne', 'prix', 'quantite', 'statut', 'adresse', 'rib', 'iban',
+    'فاتور', 'فواتير', 'مجموع', 'اجمالي', 'مبلغ', 'ضريب', 'مورد', 'زبون', 'دفع', 'تسليم',
+    'مواد', 'منتج', 'سلع', 'كم', 'سعر', 'ثمن', 'تاريخ', 'استحقاق', 'شيك', 'تحويل', 'درهم',
+)
+
+_SALUTATIONS = (
+    'bonjour', 'bonjours', 'bonjr', 'bjr', 'bonsoir', 'bsr', 'salut', 'saluts', 'slt',
+    'coucou', 'cc', 'hello', 'hi', 'hey', 'salam', 'slm', 'salam alaykom', 'assalam',
+    'ca va', 'cava', 'comment ca va', 'comment allez vous', 'labas',
+    'السلام عليكم', 'سلام عليكم', 'سلام', 'مرحبا', 'اهلا', 'اهلا وسهلا',
+    'صباح الخير', 'مساء الخير', 'كيف حالك', 'كيف الحال', 'لاباس',
+)
+
+_REMERCIEMENTS = (
+    'merci', 'mercii', 'merci beaucoup', 'thanks', 'thank you', 'thx', 'choukran', 'chokran',
+    'shukran', 'parfait', 'super', 'excellent', 'bravo', 'top', 'ok', 'oki', 'okii',
+    'daccord', 'd accord', 'tres bien', 'bien recu', 'c est bon', 'cest bon',
+    'شكرا', 'شكرا جزيلا', 'ممتاز', 'رائع', 'جيد', 'حسنا', 'بارك الله فيك',
+)
+
+_AIDE_BOT = (
+    'aide', 'help', 'qui es tu', 'qui etes vous', 'tu fais quoi', 'que peux tu faire',
+    'comment tu marches', 'comment ca marche', 'comment utiliser', 'tes capacites',
+    'من انت', 'كيف تعمل', 'مساعده', 'مساعدة', 'ماذا تفعل', 'كيف استعمل',
+)
+
+_AU_REVOIR = (
+    'au revoir', 'aurevoir', 'a bientot', 'bye', 'goodbye', 'bonne journee', 'bonne soiree',
+    'مع السلامه', 'مع السلامة', 'الى اللقاء', 'وداعا',
+)
+
+
+def _reponse_conversationnelle(question: str, langue: str, chemin_base: Path) -> dict | None:
+    """Detecte les salutations/politesse/aide pures sans lancer FAISS ni recherche d'extraits."""
+    q_norm = stockage.normaliser_texte_recherche(question)
+    q_propre = re.sub(r'[^\w\s\u0600-\u06ff]+', ' ', q_norm).strip()
+    q_propre = re.sub(r'\s+', ' ', q_propre)
+    mots = q_propre.split()
+    if not mots or len(mots) > 8:
+        return None
+    # Si la phrase contient un chiffre ou un mot metier (mot entier), on lance toujours le RAG complet.
+    mots_set = set(mots)
+    prefixes_metier = ('factur', 'fournisseur', 'montant', 'فاتور', 'فواتير', 'ضريب')
+    a_mot_metier = bool(mots_set & set(_MOTS_METIER_RAG)) or any(
+        mot.startswith(pref) for mot in mots for pref in prefixes_metier
+    )
+    if re.search(r'\d', question) or a_mot_metier:
+        return None
+
+    def _matche(liste: tuple[str, ...]) -> bool:
+        if q_propre in liste:
+            return True
+        if any(q_propre.startswith(p + ' ') or q_propre.endswith(' ' + p) for p in liste if len(p) >= 3):
+            return True
+        if len(mots) <= 3:
+            for p in liste:
+                if len(p) >= 4 and abs(len(q_propre) - len(p)) <= 2:
+                    if SequenceMatcher(None, q_propre, p).ratio() >= 0.80:
+                        return True
+        return False
+
+    nb_factures = 0
+    if Path(chemin_base).is_file():
+        try:
+            nb_factures = len(stockage.lister_factures(chemin_base, lecture_seule=True))
+        except Exception:
+            nb_factures = 0
+
+    reponse = None
+    if _matche(_SALUTATIONS):
+        if langue == 'ar':
+            reponse = (
+                f"مرحباً بك! أنا مساعد DocumentAI لتحليل الفواتير (بالعربية والفرنسية).\n"
+                f"لديك حالياً {nb_factures} فاتورة مسجلة في قاعدة البيانات. يمكنك مثلاً أن تسألني:\n"
+                "- ما هو المبلغ الإجمالي (HT / TVA / TTC) لجميع الفواتير؟\n"
+                "- ما هي شروط الدفع أو التسليم في فاتورة معينة؟\n"
+                "- ما هي المواد والمنتجات الموجودة لدى مورد معين؟"
+            )
+        else:
+            reponse = (
+                f"Bonjour ! Je suis votre assistant DocumentAI (FR / AR).\n"
+                f"Vous avez actuellement {nb_factures} facture(s) enregistrée(s) dans SQLite. Voici des exemples de questions que vous pouvez me poser :\n"
+                "- Total global : Quel est le total HT, TVA et TTC de toutes les factures ?\n"
+                "- Preuve visuelle : Quelles sont les conditions de paiement ou de livraison sur la facture DEMO-2025-00029 ?\n"
+                "- Recherche bilingue : ما هي الفواتير المسجلة وما هو المبلغ الإجمالي؟"
+            )
+    elif _matche(_AIDE_BOT):
+        if langue == 'ar':
+            reponse = (
+                "أقوم بتحليل الفواتير المسجلة في SQLite بدقة حسابية تامة (Decimal) مع البحث الدلالي (FAISS + RandomForest) وعرض الدليل مباشرة بإطار أحمر على صورة الفاتورة الأصلية.\n"
+                "- اسأل عن المبالغ والضرائب أو قارن بين الموردين.\n"
+                "- اسأل عن شروط الدفع أو التسليم أو المواد في أي فاتورة."
+            )
+        else:
+            reponse = (
+                "Je combine SQLite (calculs exacts en Decimal), FAISS (BAAI/bge-m3) et un Re-ranker RandomForest pour interroger vos factures FR / AR avec preuve visuelle encadrée en rouge :\n"
+                "- Calculs comptables : totaux HT, TVA, TTC par fournisseur, devise ou période.\n"
+                "- Clauses & détails : conditions de paiement, livraison, échéance et articles.\n"
+                "- Conversation suivie : vous pouvez enchaîner vos questions sur une même facture."
+            )
+    elif _matche(_REMERCIEMENTS):
+        reponse = (
+            "العفو! إذا كان لديك أي سؤال آخر حول فواتيرك، أنا جاهز لمساعدتك."
+            if langue == 'ar'
+            else "Avec plaisir ! N'hésitez pas si vous avez une autre question sur vos factures."
+        )
+    elif _matche(_AU_REVOIR):
+        reponse = (
+            "مع السلامة! أتمنى لك يوماً سعيداً."
+            if langue == 'ar'
+            else "Au revoir et bonne continuation ! Vos factures restent disponibles à tout moment."
+        )
+
+    if reponse is None:
+        return None
+
+    return {
+        'etat': 'conversation',
+        'langue_question': langue,
+        'message': (
+            'إجابة محادثة مباشرة (دون الحاجة للبحث في الفواتير).'
+            if langue == 'ar'
+            else 'Réponse conversationnelle directe (aucune recherche documentaire nécessaire).'
+        ),
+        'reponse': reponse,
+        'references': [],
+        'calculs': {'nombre_factures': 0, 'par_devise': {}},
+        'factures_correspondantes': [],
+        'sources': [],
+        'filtres_appliques': {},
+        'moteur_vectoriel': {
+            'actif': False,
+            'modele': modele_embedding_nom(),
+            'index_type': 'FAISS IndexFlatIP',
+            'nombre_vecteurs': 0,
+            'diagnostic': 'Message conversationnel (sans recherche documentaire).',
+        },
+    }
+
+
 def poser_question_hybride(
     question: str,
     chemin_base: Path,
@@ -755,6 +1068,7 @@ def poser_question_hybride(
     top_k: int = 8,
     utiliser_llm: bool = True,
     embedder=None,
+    historique: list[dict] | None = None,
 ) -> dict:
     """Pipeline complet RAG hybride : SQLite exact + FAISS BAAI/bge-m3 + synthese citee."""
     question = (question or '').strip()
@@ -762,6 +1076,19 @@ def poser_question_hybride(
         raise ValueError('Saisissez une question entre 1 et 500 caractères.')
 
     langue = detecter_langue_question(question)
+    conv = _reponse_conversationnelle(question, langue, chemin_base)
+    if conv is not None:
+        return conv
+    hist_propre = [
+        {
+            'role': 'user' if m.get('role') == 'user' else 'assistant',
+            'texte': str(m.get('texte') or '')[:400],
+            'numero_document': m.get('numero_document'),
+            'fournisseur': m.get('fournisseur'),
+        }
+        for m in (historique or [])[-6:]
+        if isinstance(m, dict) and str(m.get('texte') or '').strip()
+    ]
     recherche = rechercher_hybride(
         question,
         chemin_base,
@@ -769,6 +1096,7 @@ def poser_question_hybride(
         facture_id=facture_id,
         top_k=top_k,
         embedder=embedder,
+        historique=hist_propre,
     )
 
     sources = recherche['sources']
@@ -792,40 +1120,57 @@ def poser_question_hybride(
     message = 'Réponse calculée localement depuis SQLite et l’index vectoriel.'
 
     if utiliser_llm:
+        schema = {
+            'type': 'object',
+            'properties': {
+                'reponse': {'type': 'string'},
+                'references': {'type': 'array', 'items': {'type': 'string'}},
+            },
+            'required': ['reponse', 'references'],
+            'additionalProperties': False,
+        }
+        contexte_llm = {
+            'question': question,
+            'langue_reponse_attendue': 'arabe' if langue == 'ar' else 'francais',
+            'historique_conversation': [{'role': m['role'], 'texte': m['texte']} for m in hist_propre[-4:]],
+            'filtres_detectes': recherche['filtres_appliques'],
+            'calculs_exacts_sqlite': recherche['calculs'],
+            'factures_structurees': recherche['factures_correspondantes'][:25],
+            'extraits': [
+                {
+                    'id': s['id'],
+                    'facture_id': s['facture_id'],
+                    'numero_document': s['numero_document'],
+                    'fournisseur': s['fournisseur'],
+                    'date_facture': s['date_facture'],
+                    'type_source': s['type_source'],
+                    'page': s['page'],
+                    'texte': s['extrait'],
+                }
+                for s in sources
+            ],
+        }
+        autorises = {s['id'] for s in sources}
+
+        def _valider_reponse_llm(analyse):
+            if not isinstance(analyse, dict):
+                return None, []
+            txt = analyse.get('reponse')
+            refs = analyse.get('references', [])
+            if (
+                isinstance(txt, str)
+                and txt.strip()
+                and isinstance(refs, list)
+                and all(isinstance(r, str) and r in autorises for r in refs)
+            ):
+                return txt.strip(), list(dict.fromkeys(refs))
+            return None, []
+
         try:
             _, modele = gemini.configuration()
-            schema = {
-                'type': 'object',
-                'properties': {
-                    'reponse': {'type': 'string'},
-                    'references': {'type': 'array', 'items': {'type': 'string'}},
-                },
-                'required': ['reponse', 'references'],
-                'additionalProperties': False,
-            }
-            contexte_gemini = {
-                'question': question,
-                'langue_reponse_attendue': 'arabe' if langue == 'ar' else 'francais',
-                'filtres_detectes': recherche['filtres_appliques'],
-                'calculs_exacts_sqlite': recherche['calculs'],
-                'factures_structurees': recherche['factures_correspondantes'][:25],
-                'extraits': [
-                    {
-                        'id': s['id'],
-                        'facture_id': s['facture_id'],
-                        'numero_document': s['numero_document'],
-                        'fournisseur': s['fournisseur'],
-                        'date_facture': s['date_facture'],
-                        'type_source': s['type_source'],
-                        'page': s['page'],
-                        'texte': s['extrait'],
-                    }
-                    for s in sources
-                ],
-            }
             payload = {
                 'systemInstruction': {'parts': [{'text': SYSTEM_RAG_HYBRIDE}]},
-                'contents': [{'role': 'user', 'parts': [{'text': json.dumps(contexte_gemini, ensure_ascii=False)}]}],
+                'contents': [{'role': 'user', 'parts': [{'text': json.dumps(contexte_llm, ensure_ascii=False)}]}],
                 'generationConfig': {
                     'temperature': 0,
                     'responseMimeType': 'application/json',
@@ -849,17 +1194,10 @@ def poser_question_hybride(
             if candidat.get('finishReason') != 'STOP':
                 raise ValueError('Réponse Gemini interrompue.')
             analyse = json.loads(''.join(p.get('text', '') for p in candidat['content']['parts'] if not p.get('thought')))
-            autorises = {s['id'] for s in sources}
-            refs = analyse.get('references', [])
-            if (
-                isinstance(analyse, dict)
-                and isinstance(analyse.get('reponse'), str)
-                and analyse['reponse'].strip()
-                and isinstance(refs, list)
-                and all(isinstance(r, str) and r in autorises for r in refs)
-            ):
-                reponse_texte = analyse['reponse'].strip()
-                refs_validees = list(dict.fromkeys(refs))
+            txt_ok, refs_ok = _valider_reponse_llm(analyse)
+            if txt_ok is not None:
+                reponse_texte = txt_ok
+                refs_validees = refs_ok
                 etat = 'reponse'
                 message = (
                     'Réponse hybride fondée sur SQLite et les documents cités ; vérifiez les originaux.'
@@ -868,6 +1206,23 @@ def poser_question_hybride(
                 )
         except Exception:
             reponse_texte = None
+
+        # Repli LLM 100 % local via Ollama si Gemini est indisponible (ex. hors-ligne)
+        if reponse_texte is None:
+            try:
+                analyse_loc = _generer_rag_ollama(contexte_llm, schema)
+                txt_ok, refs_ok = _valider_reponse_llm(analyse_loc)
+                if txt_ok is not None:
+                    reponse_texte = txt_ok
+                    refs_validees = refs_ok
+                    etat = 'reponse_ollama'
+                    message = (
+                        'Réponse générée localement via Ollama (Gemini indisponible) ; vérifiez les originaux.'
+                        if langue == 'fr'
+                        else 'إجابة مولّدة محلياً عبر Ollama؛ يرجى مراجعة الأصول.'
+                    )
+            except Exception:
+                reponse_texte = None
 
     if reponse_texte is None:
         reponse_texte, refs_validees = _reponse_secours(question, langue, recherche)

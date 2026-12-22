@@ -35,3 +35,17 @@ sauvegarde*/
 *.avant*
 *_avant_*
 *.backup
+
+# DevOps / MLOps (TP)
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+pytest-report.xml
+mlflow.db
+mlruns/
+mlartifacts/
+results.jtl
+jmeter-report/
+api.log
+release/

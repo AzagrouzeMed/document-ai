@@ -23,6 +23,7 @@ def ouvrir_connexion(chemin_base=None, *, lecture_seule=False):
         chemin.parent.mkdir(parents=True, exist_ok=True)
         connexion = sqlite3.connect(chemin)
     connexion.row_factory = sqlite3.Row
+    connexion.execute("PRAGMA busy_timeout = 5000")
     connexion.execute("PRAGMA foreign_keys = ON")
 
     return connexion
@@ -33,6 +34,11 @@ def initialiser_base(chemin_base=None):
     connexion = ouvrir_connexion(chemin_base)
 
     try:
+        # Mode WAL pour supporter les lectures/ecritures concurrentes (RAG + extraction).
+        try:
+            connexion.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass
         with connexion:
             connexion.execute("BEGIN IMMEDIATE")
             connexion.execute("""
@@ -179,7 +185,10 @@ def rechercher_pages_document(facture_id,recherche,chemin_base=None,*,question=F
     if not mots or len(mots)>20:
         raise ValueError('Saisissez de 1 à 20 mots contenant des lettres ou des chiffres.')
     if question:
-        vides=set('quelles quelle quels quel sont est les le la des de du un une et sur dans document facture que qui comment à au aux'.split())
+        vides=set(
+            'quelles quelle quels quel sont est les le la des de du un une et sur dans document facture que qui comment à au aux '
+            'في من على ما هي هو كم هل عن مع التي الذي هذه هذا فاتورة الوثيقة'.split()
+        )
         mots=[m for m in mots if m.lower() not in vides] or mots
     expression=(' OR ' if question else ' AND ').join('"'+mot+'"' for mot in mots)
     with closing(ouvrir_connexion(chemin_base,lecture_seule=True)) as connexion:
@@ -324,6 +333,10 @@ def _migrer(connexion):
     existants = {r['name'] for r in connexion.execute('PRAGMA table_info(factures)')}
     if 'traitement_id' not in existants:
         connexion.execute('ALTER TABLE factures ADD COLUMN traitement_id TEXT')
+    if 'etat_paiement' not in existants:
+        connexion.execute("ALTER TABLE factures ADD COLUMN etat_paiement TEXT NOT NULL DEFAULT 'a_confirmer'")
+    if 'date_reglement' not in existants:
+        connexion.execute('ALTER TABLE factures ADD COLUMN date_reglement TEXT')
     connexion.execute(
         'CREATE UNIQUE INDEX IF NOT EXISTS factures_traitement_unique ON factures(traitement_id)')
 
@@ -532,6 +545,87 @@ def lire_validations(facture_id, chemin_base=None, *, lecture_seule=False):
     with closing(ouvrir_connexion(chemin_base, lecture_seule=lecture_seule)) as connexion:
         return [dict(r) for r in connexion.execute(
             'SELECT * FROM validations WHERE facture_id = ? ORDER BY id', (facture_id,))]
+
+
+ETATS_PAIEMENT = ('a_confirmer', 'confirmee', 'reglee', 'litige')
+
+
+def definir_etat_paiement(facture_id, etat_paiement, *, date_reglement=None, auteur=None, chemin_base=None):
+    """Met a jour l'etat metier de confirmation/reglement et trace dans validations.
+
+    Ne modifie ni json_brut ni le statut d'extraction technique (a_verifier/partiel).
+    """
+    from datetime import date as _date
+
+    if not isinstance(etat_paiement, str) or etat_paiement not in ETATS_PAIEMENT:
+        raise ValueError('Etat de paiement invalide.')
+    auteur = texte_ou_null(auteur)
+    if date_reglement is not None:
+        if not isinstance(date_reglement, str):
+            raise ValueError('Date de reglement invalide.')
+        date_reglement = date_reglement.strip() or None
+        if date_reglement is not None:
+            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', date_reglement):
+                raise ValueError('Date invalide : utilisez AAAA-MM-JJ.')
+            _date.fromisoformat(date_reglement)
+    if etat_paiement == 'reglee' and date_reglement is None:
+        date_reglement = _date.today().isoformat()
+    elif etat_paiement != 'reglee':
+        date_reglement = None
+
+    with closing(ouvrir_connexion(chemin_base)) as connexion:
+        with connexion:
+            connexion.execute('BEGIN IMMEDIATE')
+            existants = {r['name'] for r in connexion.execute('PRAGMA table_info(factures)')}
+            if 'etat_paiement' not in existants:
+                connexion.execute("ALTER TABLE factures ADD COLUMN etat_paiement TEXT NOT NULL DEFAULT 'a_confirmer'")
+            if 'date_reglement' not in existants:
+                connexion.execute('ALTER TABLE factures ADD COLUMN date_reglement TEXT')
+            ligne = connexion.execute('SELECT * FROM factures WHERE id = ?', (facture_id,)).fetchone()
+            if ligne is None:
+                raise ValueError('Facture inexistante.')
+            ancien = ligne['etat_paiement'] if 'etat_paiement' in ligne.keys() else 'a_confirmer'
+            connexion.execute(
+                'UPDATE factures SET etat_paiement = ?, date_reglement = ? WHERE id = ?',
+                (etat_paiement, date_reglement, facture_id),
+            )
+            validation_id = _inserer(connexion, 'validations', dict(
+                facture_id=facture_id,
+                champ='etat_paiement',
+                ancienne_valeur=ancien,
+                nouvelle_valeur=etat_paiement,
+                action='confirmation',
+                auteur=auteur,
+                date_action=datetime.now(timezone.utc).isoformat(),
+            ))
+            return dict(
+                facture_id=facture_id,
+                etat_paiement=etat_paiement,
+                date_reglement=date_reglement,
+                validation_id=validation_id,
+            )
+
+
+def supprimer_facture(facture_id, chemin_base=None):
+    """Supprime atomiquement une facture et ses dependances (lignes, validations, pages OCR)."""
+    chemin = Path(chemin_base) if chemin_base is not None else CHEMIN_BASE
+    if not chemin.exists():
+        return False
+    with closing(ouvrir_connexion(chemin)) as connexion:
+        with connexion:
+            connexion.execute('BEGIN IMMEDIATE')
+            existe = connexion.execute('SELECT 1 FROM factures WHERE id = ?', (facture_id,)).fetchone()
+            if existe is None:
+                return False
+            table_pages = connexion.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pages_document'"
+            ).fetchone()
+            if table_pages is not None:
+                connexion.execute('DELETE FROM pages_document WHERE facture_id = ?', (facture_id,))
+            connexion.execute('DELETE FROM validations WHERE facture_id = ?', (facture_id,))
+            connexion.execute('DELETE FROM lignes_facture WHERE facture_id = ?', (facture_id,))
+            connexion.execute('DELETE FROM factures WHERE id = ?', (facture_id,))
+            return True
 
 
 _ARABE_DIACRITIQUES = re.compile(r'[\u064B-\u065F\u0670\u0640]')

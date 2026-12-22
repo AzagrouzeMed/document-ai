@@ -1,0 +1,22 @@
+[tool.black]
+line-length = 88
+include = '(moteur/(detection_doublons|reranker_rag|train_mlops)\.py|export_comptable\.py|performance/check_results\.py|tests/test_mlops_api\.py)$'
+
+[tool.ruff]
+line-length = 88
+include = [
+    "moteur/detection_doublons.py",
+    "moteur/reranker_rag.py",
+    "moteur/train_mlops.py",
+    "export_comptable.py",
+    "performance/check_results.py",
+    "tests/test_mlops_api.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", ".."]
+testpaths = ["tests"]
+addopts = "-ra"
