@@ -322,6 +322,92 @@ def health(verifier_ollama:bool=False):
     )
 
 
+_DASHBOARD_DOUBLONS_LOCK=threading.Lock()
+_DASHBOARD_DOUBLONS_CACHE={'cle':None,'valeur':None}
+
+
+def _scanner_doublons_dashboard(factures_ech,chemin_modele):
+    """Scan vectorise en 1 appel RandomForest + cache invalide des que les factures changent."""
+    from decimal import Decimal, InvalidOperation
+
+    def _dec(val):
+        if val is None:return None
+        try:
+            d=Decimal(str(val).strip().replace(',','.'))
+            return d if d.is_finite() else None
+        except (InvalidOperation,ValueError):return None
+
+    if len(factures_ech)<2:
+        return [],set(),{}
+
+    mtime_mod=chemin_modele.stat().st_mtime_ns if chemin_modele.is_file() else None
+    cle=(
+        str(chemin_modele),
+        mtime_mod,
+        tuple(
+            (
+                f.get('id'),f.get('numero_document'),f.get('fournisseur'),
+                f.get('client'),f.get('ice_fournisseur'),f.get('date_facture'),
+                f.get('total_ttc'),f.get('total_document'),f.get('devise'),
+                len(f.get('lignes') or ()),
+            )
+            for f in factures_ech
+        ),
+    )
+    with _DASHBOARD_DOUBLONS_LOCK:
+        if _DASHBOARD_DOUBLONS_CACHE['cle']==cle and _DASHBOARD_DOUBLONS_CACHE['valeur'] is not None:
+            paires_c,ids_c,risque_c=_DASHBOARD_DOUBLONS_CACHE['valeur']
+            return [dict(p) for p in paires_c],set(ids_c),dict(risque_c)
+
+    paires_eval=[]
+    feats_eval=[]
+    for i in range(len(factures_ech)):
+        fa=factures_ech[i]
+        for j in range(i+1,len(factures_ech)):
+            fb=factures_ech[j]
+            if detection_doublons._est_meme_facture(fa,fb,exclure_id=fa.get('id')):
+                continue
+            paires_eval.append((fa,fb))
+            feats_eval.append(detection_doublons.extraire_features_paire(fa,fb))
+
+    doublons_paires=[]
+    ids_doublons=set()
+    risque_par_devise={}
+    if paires_eval:
+        import numpy as np
+        bundle=detection_doublons.obtenir_bundle(chemin_modele=chemin_modele)
+        modele=bundle['modele']
+        X=np.asarray([detection_doublons._vecteur(ft) for ft in feats_eval],dtype=np.float64)
+        probas=modele.predict_proba(X)[:,1]
+        seuil=detection_doublons.SEUIL_DEFAUT
+        for (fa,fb),feats,proba in zip(paires_eval,feats_eval,probas):
+            p=float(proba)
+            if p<seuil:
+                continue
+            paire=tuple(sorted((fa['id'],fb['id'])))
+            ids_doublons.update(paire)
+            dev_p=(fa.get('devise') or fb.get('devise') or 'NON_PRECISEE').strip().upper() or 'NON_PRECISEE'
+            ttc_p=_dec(fa.get('total_ttc') or fb.get('total_ttc'))
+            if ttc_p is not None:
+                risque_par_devise[dev_p]=risque_par_devise.get(dev_p,Decimal('0'))+ttc_p
+            doublons_paires.append(dict(
+                facture_a_id=paire[0],facture_b_id=paire[1],
+                numero_document=fa.get('numero_document') or fb.get('numero_document'),
+                fournisseur=fa.get('fournisseur') or fb.get('fournisseur'),
+                total_ttc=fa.get('total_ttc') or fb.get('total_ttc'),
+                devise=fa.get('devise') or fb.get('devise'),
+                pourcentage=int(round(p*100)),
+                raisons=detection_doublons._expliquer_match(fa,fb,feats),
+            ))
+        doublons_paires.sort(key=lambda item:item['pourcentage'],reverse=True)
+
+    with _DASHBOARD_DOUBLONS_LOCK:
+        _DASHBOARD_DOUBLONS_CACHE['cle']=cle
+        _DASHBOARD_DOUBLONS_CACHE['valeur']=(doublons_paires,ids_doublons,risque_par_devise)
+
+    return [dict(p) for p in doublons_paires],set(ids_doublons),dict(risque_par_devise)
+
+
 @app.get('/api/dashboard')
 def dashboard_analytique():
     """Tableau de bord financier et ML en lecture seule depuis SQLite."""
@@ -404,36 +490,15 @@ def dashboard_analytique():
         ))
     echeances.sort(key=lambda x:x['date_echeance'])
 
-    # Scan rapide RandomForest des doublons potentiels dans la base courante (plafonne a 60 factures)
-    doublons_paires=[]
-    ids_doublons=set()
-    risque_doublons_par_devise={}
+    # Scan vectorise + cache RandomForest des doublons potentiels (plafonne a 60 factures)
     try:
-        vus=set()
-        for f in factures[:60]:
-            matches=detection_doublons.detecter_doublons_pour_facture(
-                f,factures[:60],exclure_id=f['id'],chemin_modele=modele_doublons_path(),limite=2
-            )
-            for m in matches:
-                paire=tuple(sorted((f['id'],m['facture_id'])))
-                if paire in vus:continue
-                vus.add(paire)
-                ids_doublons.update(paire)
-                dev_p=(f.get('devise') or m.get('devise') or 'NON_PRECISEE').strip().upper() or 'NON_PRECISEE'
-                ttc_p=_dec(f.get('total_ttc') or m.get('total_ttc'))
-                if ttc_p is not None:
-                    risque_doublons_par_devise[dev_p]=risque_doublons_par_devise.get(dev_p,Decimal('0'))+ttc_p
-                doublons_paires.append(dict(
-                    facture_a_id=paire[0],facture_b_id=paire[1],
-                    numero_document=f.get('numero_document') or m.get('numero_document'),
-                    fournisseur=f.get('fournisseur') or m.get('fournisseur'),
-                    total_ttc=f.get('total_ttc') or m.get('total_ttc'),
-                    devise=f.get('devise') or m.get('devise'),
-                    pourcentage=m['pourcentage'],
-                    raisons=m['raisons'],
-                ))
+        doublons_paires,ids_doublons,risque_doublons_par_devise=_scanner_doublons_dashboard(
+            factures[:60],modele_doublons_path()
+        )
     except Exception:
         doublons_paires=[]
+        ids_doublons=set()
+        risque_doublons_par_devise={}
 
     # Construction du cockpit d'aide a la decision
     total_n=max(len(factures),1)
