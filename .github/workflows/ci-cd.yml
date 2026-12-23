@@ -65,6 +65,7 @@ jobs:
         run: |
           python -m pytest -v \
             tests/test_mlops_api.py \
+            tests/test_eval_ragas.py \
             tests/test_detection_doublons.py \
             tests/test_reranker_rag.py \
             tests/test_dashboard_decision.py \
@@ -83,6 +84,7 @@ jobs:
             tests/test_validation_montants_web.py \
             --cov=moteur.detection_doublons \
             --cov=moteur.reranker_rag \
+            --cov=moteur.eval_ragas \
             --cov=moteur.validation_donnees \
             --cov=export_comptable \
             --cov=rag_hybride \
@@ -235,7 +237,7 @@ jobs:
       - name: Prepare validated package for deployment team
         run: |
           mkdir -p release/data
-          cp -r app.py stockage.py rag_hybride.py rag_document.py rapport_pdf.py export_comptable.py traitement_document.py lancer_web.py requirements_web.txt moteur static assets release/
+          cp -r app.py stockage.py rag_hybride.py rag_document.py rapport_pdf.py export_comptable.py traitement_document.py lancer_web.py requirements_web.txt requirements_azure.txt moteur static assets release/
           cp data/modele_*.joblib data/modele_*.json release/data/
 
       - name: Save validated application package
@@ -244,4 +246,37 @@ jobs:
           name: application
           path: DocumentAI_Web/release/
 
-  # JOB 6 : DEPLOYMENT — laisse a l'equipe / membre charge du deploiement Azure.
+  # ======================================
+  # JOB 6 : DEPLOYMENT (Azure App Service)
+  # ======================================
+  deploy:
+    needs: [performance]
+    runs-on: ubuntu-latest
+    if: ${{ github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_DEPLOY == 'true' }}
+    steps:
+      - name: Download validated application package
+        uses: actions/download-artifact@v4
+        with:
+          name: application
+          path: DocumentAI_Web/release
+
+      - name: Prepare Azure requirements.txt (lightweight cloud build)
+        run: cp release/requirements_azure.txt release/requirements.txt
+
+      - name: Deploy to Azure Web App
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: DocumentAI_Web/release
+
+      - name: Verify deployed /health endpoint
+        run: |
+          for i in {1..12}; do
+            if curl -fs "https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net/health"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Azure health check did not respond in time (check Startup Command & DOCUMENTAI_ALLOWED_HOSTS)."
+          exit 1

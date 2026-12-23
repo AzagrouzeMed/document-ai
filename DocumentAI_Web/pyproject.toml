@@ -1,6 +1,6 @@
 [tool.black]
 line-length = 88
-include = '(moteur/(detection_doublons|reranker_rag|train_mlops)\.py|export_comptable\.py|performance/check_results\.py|tests/test_mlops_api\.py)$'
+include = '(moteur/(detection_doublons|reranker_rag|train_mlops|eval_ragas)\.py|export_comptable\.py|performance/check_results\.py|tests/test_(mlops_api|eval_ragas)\.py)$'
 
 [tool.ruff]
 line-length = 88
@@ -8,9 +8,11 @@ include = [
     "moteur/detection_doublons.py",
     "moteur/reranker_rag.py",
     "moteur/train_mlops.py",
+    "moteur/eval_ragas.py",
     "export_comptable.py",
     "performance/check_results.py",
     "tests/test_mlops_api.py",
+    "tests/test_eval_ragas.py",
 ]
 
 [tool.ruff.lint]
