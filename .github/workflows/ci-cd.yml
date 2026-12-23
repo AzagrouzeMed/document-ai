@@ -271,12 +271,14 @@ jobs:
           package: DocumentAI_Web/release
 
       - name: Verify deployed /health endpoint
+        env:
+          APP_URL: ${{ vars.AZURE_WEBAPP_URL || format('https://{0}.azurewebsites.net', secrets.AZURE_WEBAPP_NAME) }}
         run: |
           for i in {1..12}; do
-            if curl -fs "https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net/health"; then
+            if curl -fs "${APP_URL}/health"; then
               exit 0
             fi
             sleep 10
           done
-          echo "Azure health check did not respond in time (check Startup Command & DOCUMENTAI_ALLOWED_HOSTS)."
+          echo "Azure health check did not respond in time for ${APP_URL}/health."
           exit 1
